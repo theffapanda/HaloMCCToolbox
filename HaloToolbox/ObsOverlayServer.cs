@@ -12,7 +12,7 @@ namespace HaloToolbox;
 internal sealed class ObsOverlayServer : IDisposable
 {
     private const int Port = 19998;
-    private const string OverlayVersion = "component-placement-v20";
+    private const string OverlayVersion = "selected-styles-v21";
     private static readonly ResourceManager AppResources =
         new("HaloMCCToolbox.g", typeof(ObsOverlayServer).Assembly);
     private readonly object _sync = new();
@@ -407,6 +407,27 @@ internal sealed class ObsOverlayServer : IDisposable
     .recap-progress { height: 2px; margin-top: 8px; background: rgba(0,200,255,.18); overflow: hidden; }
     .recap-progress > div { height: 100%; background: var(--cyan); transform-origin: left; }
     @keyframes recapIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+    .network.modern { position: relative; display: grid; grid-template-columns: 150px 242px; }
+    .network.modern.hidden { display: none; }
+    .network.modern > .row:first-child { grid-column: 1 / -1; min-height: 28px; padding-right: 245px; }
+    .network.modern .section-title { display: none; }
+    .network.modern .server { color: var(--cyan); text-align: left; font-weight: bold; }
+    .network.modern .vpn { text-align: left; }
+    .network.modern > .row:nth-child(2) { position: absolute; right: 0; top: 0; justify-content: flex-end; gap: 16px; }
+    .network.modern .quality { flex-direction: row-reverse; gap: 16px; }
+    .network.modern .ping, .network.modern .loss, .network.modern .jitter { font-size: 14px; color: #e7f5ff; }
+    .network.modern .traffic { flex-direction: column; justify-content: center; gap: 7px; font-size: 12px; }
+    .network.modern .packets { display: none; }
+    .network.modern .graph { height: 54px; }
+    .network.modern .firewall-status { grid-column: 1 / -1; }
+    .session.modern { width: 320px; flex-basis: 320px; color: #e7f5ff; }
+    .session-modern { display: none; }
+    .session.modern > :not(.session-modern) { display: none; }
+    .session.modern .session-modern { display: block; width: 320px; height: 135px; }
+    .modern-record { margin-top: 12px; font-size: 20px; font-weight: 600; }
+    .modern-record span + span { margin-left: 14px; }
+    .modern-detail { margin-top: 2px; color: #8ea4b8; font-size: 12px; }
+    .modern-kd { margin-top: 10px; font-size: 18px; font-weight: 600; }
   </style>
 </head>
 <body>
@@ -491,6 +512,14 @@ internal sealed class ObsOverlayServer : IDisposable
       </section>
 
       <section id="session" class="session">
+        <div class="session-modern">
+          <div class="section-title">SESSION</div>
+          <div class="modern-record"><span id="modernWins">0W</span><span id="modernLosses">0L</span></div>
+          <div id="modernGames" class="modern-detail">0 games</div>
+          <div id="modernKd" class="modern-kd">0.00 K/D</div>
+          <div id="modernKillsDeaths" class="modern-detail">0 Kills · 0 Deaths</div>
+          <div id="modernBestSpree" class="modern-detail">Best Spree 0</div>
+        </div>
         <div class="row">
           <div class="label">SESSION</div>
           <div id="games" class="label">0 games</div>
@@ -562,13 +591,26 @@ internal sealed class ObsOverlayServer : IDisposable
       session: [920, 230],
       all: [1280, 150]
     }[component] || [1280, 150];
-    const BASE_WIDTH = componentSize[0];
-    const BASE_HEIGHT = componentSize[1];
+    let BASE_WIDTH = componentSize[0];
+    let BASE_HEIGHT = componentSize[1];
     let lastPlacementKey = "";
     let lastOverlayData = null;
     const componentOverlay = document.querySelector(".overlay");
     componentOverlay.style.width = `${BASE_WIDTH}px`;
     componentOverlay.style.minHeight = `${BASE_HEIGHT}px`;
+
+    // The full OBS source composes the same independently positioned sources.
+    const composite = isObsMode && component === "all";
+    if (composite) {
+      componentOverlay.style.display = "none";
+      for (const name of ["network", "wait", "session", "combined"]) {
+        const frame = document.createElement("iframe");
+        frame.src = `/overlay/?mode=obs&component=${name}&scale=${urlScale}`;
+        frame.title = name;
+        frame.style.cssText = "position:fixed;inset:0;width:100%;height:100%;border:0;background:transparent;pointer-events:none";
+        document.body.appendChild(frame);
+      }
+    }
 
     function formatKb(value) {
       if (value === null || value === undefined) return "--";
@@ -663,7 +705,13 @@ internal sealed class ObsOverlayServer : IDisposable
       try {
         const data = await fetch("/state.json", { cache: "no-store" }).then(r => r.json());
         lastOverlayData = data;
-        applyPlacement(data);
+        $("network").classList.toggle("modern", !!data.networkModern);
+        $("session").classList.toggle("modern", !!data.sessionModern);
+        [BASE_WIDTH, BASE_HEIGHT] = component === "session" && data.sessionModern
+          ? [340, 160]
+          : component === "wait" && data.matchmakingWaitModern ? [360, 148] : componentSize;
+        componentOverlay.style.width = `${BASE_WIDTH}px`;
+        componentOverlay.style.minHeight = `${BASE_HEIGHT}px`;
         const hasPing = data.rttMs !== null && data.rttMs !== undefined;
         const hasNetwork = hasPing || data.uploadKilobytesPerSecond !== null || data.downloadKilobytesPerSecond !== null;
         const showCombined = component === "combined" && data.showCombinedOverlay;
@@ -681,15 +729,15 @@ internal sealed class ObsOverlayServer : IDisposable
         set("combinedWinRate", combinedGames > 0 ? `${Math.round(((data.wins ?? 0) / combinedGames) * 100)}%` : "--");
         set("combinedKd", data.sessionKd || "0.00");
         $("network").classList.toggle("hidden", component !== "all" && component !== "network" || !data.showNetworkStats);
-        setBlankable("server", hasNetwork && data.serverLabel !== "SERVER: --" ? data.serverLabel : "");
+        setBlankable("server", data.serverLabel || "SERVER: --");
         setBlankable("vpn", data.vpnRegion ? `VPN: ${data.vpnRegion}` : "");
         setBlankable("firewallStatus", data.firewallStatus);
         $("firewallStatus").style.color = data.firewallStatusColor || "var(--muted)";
-        setBlankable("ping", hasPing ? `Ping: ${data.rttMs} ms` : "");
+        setBlankable("ping", hasPing ? `${data.networkModern ? "PING" : "Ping:"} ${data.rttMs} ms` : "");
         const hasJitter = data.jitterMs !== null && data.jitterMs !== undefined;
-        setBlankable("jitter", hasJitter ? `Jitter: ${data.jitterMs.toFixed(1)} ms` : "");
+        setBlankable("jitter", hasJitter ? `${data.networkModern ? "JITTER" : "Jitter:"} ${data.jitterMs.toFixed(1)} ms` : "");
         $("jitter").style.color = !hasJitter ? "" : data.jitterMs < 10 ? "var(--green)" : data.jitterMs < 20 ? "var(--cyan)" : "var(--red)";
-        setBlankable("loss", hasNetwork ? `Loss: ${(data.packetLossPercent ?? 0).toFixed(0)}%` : "");
+        setBlankable("loss", hasNetwork ? `${data.networkModern ? "LOSS" : "Loss:"} ${(data.packetLossPercent ?? 0).toFixed(0)}%` : "");
         setBlankable("up", data.uploadKilobytesPerSecond !== null && data.uploadKilobytesPerSecond !== undefined ? formatKb(data.uploadKilobytesPerSecond) : "");
         setBlankable("down", data.downloadKilobytesPerSecond !== null && data.downloadKilobytesPerSecond !== undefined ? formatKb(data.downloadKilobytesPerSecond) : "");
         setBlankable("upPackets", data.uploadPacketsPerSecond !== null && data.uploadPacketsPerSecond !== undefined ? `${data.uploadPacketsPerSecond.toFixed(0)} packets/s` : "");
@@ -726,13 +774,14 @@ internal sealed class ObsOverlayServer : IDisposable
           set("waitDetail", hasPopulation
             ? `${data.matchmakingPopulation} player${data.matchmakingPopulation === 1 ? "" : "s"} searching ${playlistName} across ${searchScope} - your wait time may vary`
             : `elapsed ${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, "0")}`);
+          if (data.matchmakingSearchRank !== null && data.matchmakingSearchRank !== undefined) {
+            const rankText = `Submitted rank ${data.matchmakingSearchRank}`;
+            set("waitPopulation", rankText + " · " + $("waitPopulation").textContent);
+            set("waitDetail", rankText + " · " + $("waitDetail").textContent);
+          }
         }
 
-        // A dedicated session window exists only while that component is enabled,
-        // so keep it rendered during startup and empty-state snapshots. The
-        // combined page still honors the visibility setting from app state.
-        const sessionAllowed = component === "session" ||
-          (component === "all" && data.showSessionStats);
+        const sessionAllowed = (component === "session" || component === "all") && data.showSessionStats;
         // Keep the empty session on the exact same render path as a completed,
         // expired recap. Without this normalization the && expression returns
         // null (not false) until the first game creates a recap object.
@@ -751,7 +800,7 @@ internal sealed class ObsOverlayServer : IDisposable
           expiresAtUtc: "1970-01-01T00:00:00Z"
         };
         const showRecap = Boolean(
-          sessionAllowed && Date.now() < Date.parse(recap.expiresAtUtc));
+          sessionAllowed && !data.sessionModern && Date.now() < Date.parse(recap.expiresAtUtc));
         $("session").classList.toggle("hidden", !sessionAllowed || showRecap);
         $("recap").classList.toggle("hidden", !showRecap);
         if (showRecap) {
@@ -778,6 +827,12 @@ internal sealed class ObsOverlayServer : IDisposable
           $("recapProgress").style.transform = `scaleX(${remaining})`;
         }
         const games = data.gamesPlayed ?? 0;
+        set("modernWins", `${data.wins ?? 0}W`);
+        set("modernLosses", `${data.losses ?? 0}L`);
+        set("modernGames", `${games} game${games === 1 ? "" : "s"}`);
+        set("modernKd", `${data.sessionKd || "0.00"} K/D`);
+        set("modernKillsDeaths", `${data.kills ?? 0} Kills · ${data.deaths ?? 0} Deaths`);
+        set("modernBestSpree", `Best Spree ${data.bestSpree ?? 0}`);
         set("wins", `${data.wins ?? 0}W`);
         set("losses", `${data.losses ?? 0}L`);
         set("games", `${games} game${games === 1 ? "" : "s"}`);
@@ -792,12 +847,15 @@ internal sealed class ObsOverlayServer : IDisposable
           const countText = `\u00D7${count}`;
           if (countElement.textContent !== countText) countElement.textContent = countText;
         });
+        applyPlacement(data);
       } catch {
       }
     }
 
-    refresh();
-    setInterval(refresh, 500);
+    if (!composite) {
+      refresh();
+      setInterval(refresh, 500);
+    }
     window.addEventListener("resize", () => {
       if (!lastOverlayData) return;
       lastPlacementKey = "";
@@ -812,6 +870,8 @@ internal sealed class ObsOverlayServer : IDisposable
 internal sealed record ObsOverlaySnapshot(
     bool ShowSessionStats,
     bool ShowNetworkStats,
+    bool NetworkModern,
+    bool SessionModern,
     bool ShowCombinedOverlay,
     bool ShowMatchmakingWait,
     int? MatchmakingWaitSeconds,
@@ -854,11 +914,14 @@ internal sealed record ObsOverlaySnapshot(
     double OverlayTopRatio,
     double OverlayWidthRatio,
     double OverlayHeightRatio,
-    IReadOnlyDictionary<string, ObsOverlayPlacement> OverlayPlacements)
+    IReadOnlyDictionary<string, ObsOverlayPlacement> OverlayPlacements,
+    double? MatchmakingSearchRank = null)
 {
     public static ObsOverlaySnapshot Empty { get; } = new(
         ShowSessionStats: true,
         ShowNetworkStats: true,
+        NetworkModern: false,
+        SessionModern: false,
         ShowCombinedOverlay: false,
         ShowMatchmakingWait: false,
         MatchmakingWaitSeconds: null,

@@ -45,6 +45,7 @@ The **Playlist Explorer** reads MCC's live `findgamehopperdb-v4.xml` and turns t
 - Browse Social and Ranked playlists by game size and playlist name.
 - Filter by included games and categories.
 - Inspect map, mode, variant, raw weight, and normalized share for every entry.
+- Select an entry to inspect its time limit, score to win, starting weapons, preset loadouts, and base player traits from the installed game variant. Player traits expand to show health, shields, damage, movement, radar, and other supported settings. Defaults remain explicit; mode rules and powerups can override them during play.
 - The current **Rotation Schedule** appears above Live Composer. Select **Explore Schedule** to browse featured Social, Ranked 4v4, and Ranked 2v2 history and estimates without leaving the composer.
 
 ### Offline mods

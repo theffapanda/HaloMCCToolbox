@@ -1,10 +1,12 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Xml.Linq;
 
@@ -24,7 +26,8 @@ public partial class Playlists : UserControl
     private readonly ObservableCollection<PlaylistRotationViewRow> _confirmedRotationRows = new();
     private bool _loaded;
     private PlaylistMode _mode = PlaylistMode.Social;
-    private string _mccInstallationPath = App.DefaultMccPath;
+    private string _mccInstallationPath = App.LoadMccInstallationPath();
+    private int _loadVersion;
 
     private static readonly string[] GameOrder =
     [
@@ -37,152 +40,37 @@ public partial class Playlists : UserControl
         "Halo 4"
     ];
 
-    private static readonly (string Prefix, string DisplayName)[] H3Prefixes =
-    [
-        ("asq_chillou", "Cold Storage"),
-        ("asq_chill_", "Narrows"),
-        ("asq_armory_", "Rat's Nest"),
-        ("asq_docks_", "Longshore"),
-        ("asq_shrine_", "Sandtrap"),
-        ("asq_sidewin", "Avalanche"),
-        ("asq_descent", "Assembly"),
-        ("asq_lockout", "Blackout"),
-        ("asq_fortres", "Citadel"),
-        ("asq_constru", "Construct"),
-        ("asq_s3d_edg", "Edge"),
-        ("asq_salvati", "Epitaph"),
-        ("asq_warehou", "Foundry"),
-        ("asq_ghostto", "Ghost Town"),
-        ("asq_guardia", "Guardian"),
-        ("asq_midship", "Heretic"),
-        ("asq_deadloc", "High Ground"),
-        ("asq_s3d_tur", "Icebox"),
-        ("s3d_turf", "Icebox"),
-        ("s3d_tur", "Icebox"),
-        ("asq_isolati", "Isolation"),
-        ("asq_zanziba", "Last Resort"),
-        ("asq_spaceca", "Orbital"),
-        ("asq_sandbox", "Sandbox"),
-        ("asq_snowbou", "Snowbound"),
-        ("asq_bunkerw", "Standoff"),
-        ("asq_cyberde", "The Pit"),
-        ("asq_riverwo", "Valhalla"),
-        ("asq_s3d_wat", "Waterfall"),
-    ];
-
-    private static readonly Dictionary<string, (string MapId, string DisplayName)[]> KnownMapFiles = new()
-    {
-        ["halo2a"] =
-        [
-            ("ca_coagulation", "Bloodline"),
-            ("ca_lockout", "Lockdown"),
-            ("ca_sanctuary", "Shrine"),
-            ("ca_zanzibar", "Stonetown"),
-            ("ca_warlock", "Warlord"),
-            ("ca_ascension", "Zenith"),
-            ("ca_forge_skybox01", "Awash"),
-            ("ca_forge_skybox02", "Nebula"),
-            ("ca_forge_skybox03", "Skyward"),
-            ("ca_relic", "Remnant"),
-        ],
-        ["halo3odst"] =
-        [
-            ("sc150", "Kikowani Station"),
-            ("sc140", "NMPD HQ"),
-            ("sc130", "ONI Alpha Site"),
-            ("sc120", "Kizingo Boulevard"),
-            ("sc110", "Uplift Reserve"),
-            ("sc100", "Tayari Plaza"),
-            ("h100", "Mombasa Streets"),
-            ("l300", "Coastal Highway"),
-            ("l200", "Data Hive"),
-            ("c200", "Epilogue"),
-            ("c100", "Prepare To Drop"),
-        ],
-        ["halo4"] =
-        [
-            ("ca_deadlycrossing", "Monolith"),
-            ("ca_forge_island", "Forge Island"),
-            ("ca_forge_bonanza", "Impact"),
-            ("ca_forge_erosion", "Erosion"),
-            ("ca_blood_cavern", "Abandon"),
-            ("ca_blood_crash", "Exile"),
-            ("ca_gore_valley", "Longbow"),
-            ("ca_spiderweb", "Daybreak"),
-            ("ca_highrise", "Perdition"),
-            ("ca_dropoff", "Vertigo"),
-            ("ca_creeper", "Pitfall"),
-            ("ca_rattler", "Skyline"),
-            ("ca_redoubt", "Vortex"),
-            ("ca_warhouse", "Adrift"),
-            ("ca_forge_ravine", "Ravine"),
-            ("ca_canyon", "Meltdown"),
-            ("ca_tower", "Solace"),
-            ("ca_basin", "Outcast"),
-            ("ca_port", "Landfall"),
-            ("wraparound", "Haven"),
-            ("z05_cliffside", "Complex"),
-            ("z11_valhalla", "Ragnarok"),
-            ("zd_02_grind", "Harvest"),
-            ("dlc_dejewel", "Shatter"),
-            ("dlc_dejunkyard", "Wreckage"),
-            ("dlc_forge_island", "Forge Island"),
-            ("ff87_chopperbowl", "Quarry"),
-            ("ff86_sniperally", "Sniper Alley"),
-            ("ff90_fortsw", "Fortress"),
-            ("ff84_temple", "The Refuge"),
-            ("ff81_scurve", "The Cauldron"),
-            ("ff81_courtyard", "The Gate"),
-            ("ff91_complex", "Galileo Base"),
-            ("ff92_valhalla", "Two Giants"),
-            ("ff151_mezzanine", "Control"),
-            ("ff153_caverns", "Warrens"),
-            ("ff152_vortex", "Cyclone"),
-            ("ff155_breach", "Harvester"),
-            ("ff154_hillside", "Apex"),
-            ("dlc01_factory", "Lockup"),
-            ("dlc01_engine", "Infinity"),
-        ],
-        ["haloreach"] =
-        [
-            ("20_sword_slayer", "Sword Base"),
-            ("45_launch_station", "Countdown"),
-            ("50_panopticon", "Boardwalk"),
-            ("52_ivory_tower", "Reflection"),
-            ("70_boneyard", "Boneyard"),
-            ("45_aftship", "Zealot"),
-            ("35_island", "Spire"),
-            ("30_settlement", "Powerhouse"),
-            ("forge_halo", "Forge World"),
-            ("dlc_slayer", "Anchor 9"),
-            ("dlc_invasion", "Breakpoint"),
-            ("dlc_medium", "Tempest"),
-            ("trainingpreserve", "Highlands"),
-            ("condemned", "Condemned"),
-            ("cex_beavercreek", "Battle Canyon"),
-            ("cex_headlong", "Breakneck"),
-            ("cex_hangemhigh", "High Noon"),
-            ("cex_damnation", "Penance"),
-            ("cex_timberland", "Ridgeline"),
-            ("cex_prisoner", "Solitary"),
-            ("ff50_park", "Beachhead"),
-            ("ff45_corvette", "Corvette"),
-            ("ff20_cortyard", "Courtyard"),
-            ("ff60_icecave", "Glacier"),
-            ("ff70_holdout", "Holdout"),
-            ("ff60_airview", "Outpost"),
-            ("ff10_prototype", "Overlook"),
-            ("ff30_waterfront", "Waterfront"),
-            ("ff_unearthed", "Unearthed"),
-            ("cex_ff_halo", "Installation 04"),
-        ],
-    };
-
     public Playlists()
     {
         InitializeComponent();
         GroupList.ItemsSource = _visibleGroups;
         GridConfirmedRotations.ItemsSource = _confirmedRotationRows;
+    }
+
+    private void Playlists_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (e.Handled || e.Delta == 0) return;
+
+        // Prefer the table under the pointer. At its limits (or over a short
+        // result list), let the page scroll instead of swallowing the wheel.
+        for (DependencyObject? current = e.OriginalSource as DependencyObject;
+             current is not null;
+             current = current is Visual or System.Windows.Media.Media3D.Visual3D
+                 ? VisualTreeHelper.GetParent(current) : LogicalTreeHelper.GetParent(current))
+        {
+            if (current is ScrollViewer scroll && scroll.IsEnabled &&
+                (e.Delta > 0 ? scroll.VerticalOffset > 0 : scroll.VerticalOffset < scroll.ScrollableHeight))
+            {
+                scroll.RaiseEvent(new MouseWheelEventArgs(e.MouseDevice, e.Timestamp, e.Delta)
+                {
+                    RoutedEvent = Mouse.MouseWheelEvent,
+                    Source = scroll
+                });
+                e.Handled = true;
+                return;
+            }
+            if (ReferenceEquals(current, this)) break;
+        }
     }
 
     private void Playlists_Loaded(object sender, RoutedEventArgs e)
@@ -216,16 +104,18 @@ public partial class Playlists : UserControl
             return;
 
         _mccInstallationPath = normalizedPath;
+        _allPlaylists.Clear();
         if (_loaded)
             LoadPlaylists();
     }
 
     public IReadOnlyList<MatchmakingHopperDefinition> GetMatchmakingHoppers()
     {
-        if (_allPlaylists.Count == 0)
-            LoadPlaylists();
-
-        return _allPlaylists
+        // Population callers need hopper definitions synchronously, not variant file I/O.
+        List<PlaylistViewSummary> playlists;
+        try { playlists = _allPlaylists.Count > 0 ? _allPlaylists : ReadPlaylists(GetPlaylistXmlPath(), null); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Xml.XmlException) { return Array.Empty<MatchmakingHopperDefinition>(); }
+        return playlists
             .Where(x => !string.IsNullOrWhiteSpace(x.HopperName))
             .GroupBy(x => x.HopperName, StringComparer.OrdinalIgnoreCase)
             .Select(group =>
@@ -281,44 +171,63 @@ public partial class Playlists : UserControl
             UpdateRotationSummary(row.Source);
     }
 
-    private void LoadPlaylists()
+    private async void LoadPlaylists()
     {
+        int version = ++_loadVersion;
+        var root = _mccInstallationPath;
+        var playlistXmlPath = GetPlaylistXmlPath();
+        BtnRefresh.IsEnabled = false;
+        TxtNameStatus.Text = "Reading map and game type names from MCC files…";
         try
         {
-            _allPlaylists.Clear();
-            var playlistXmlPath = GetPlaylistXmlPath();
-
             if (!File.Exists(playlistXmlPath))
             {
+                _allPlaylists.Clear();
+                _visibleGroups.Clear();
+                CboPlaylist.ItemsSource = null;
                 ShowEmpty($"Playlist XML not found at:{Environment.NewLine}{playlistXmlPath}");
+                TxtNameStatus.Text = "Playlist data unavailable.";
                 return;
             }
-
-            var doc = XDocument.Load(playlistXmlPath);
-            var mixTags = doc
-                .Descendants("MixTag")
-                .Select(x => new
-                {
-                    Id = (string?)x.Attribute("id") ?? "",
-                    Name = (string?)x.Attribute("name") ?? ""
-                })
-                .Where(x => !string.IsNullOrWhiteSpace(x.Id))
-                .ToDictionary(x => x.Id, x => x.Name, StringComparer.OrdinalIgnoreCase);
-
-            var playlists = doc
-                .Descendants("Playlist")
-                .Select(x => ParsePlaylist(x, mixTags))
-                .Where(x => x is not null && !x.IsDebug)
-                .Cast<PlaylistViewSummary>()
-                .ToList();
-
+            var playlists = await Task.Run(() => ReadPlaylists(playlistXmlPath, new PlaylistNameResolver(root)));
+            if (version != _loadVersion) return;
+            var previousMode = _mode;
+            var previousSize = CboSize.SelectedItem as string;
+            var previousId = (CboPlaylist.SelectedItem as PlaylistViewSummary)?.Id;
+            _allPlaylists.Clear();
             _allPlaylists.AddRange(playlists);
-            SetMode(PlaylistMode.Social);
+            SetMode(previousMode);
+            if (previousSize is not null && CboSize.Items.Contains(previousSize)) CboSize.SelectedItem = previousSize;
+            var previous = _allPlaylists.FirstOrDefault(x => x.Id == previousId);
+            if (previous is not null && CboPlaylist.Items.Contains(previous)) CboPlaylist.SelectedItem = previous;
+            int fallbacks = playlists.SelectMany(x => x.Entries).Count(x => x.HasNameFallback);
+            TxtNameStatus.Text = fallbacks == 0
+                ? $"Names loaded from MCC files · {playlists.Count} playlists"
+                : $"Names loaded · {fallbacks:N0} entries use a labeled name fallback";
         }
         catch (Exception ex)
         {
+            if (version != _loadVersion) return;
+            _allPlaylists.Clear();
+            _visibleGroups.Clear();
+            CboPlaylist.ItemsSource = null;
+            TxtNameStatus.Text = "Playlist data unavailable.";
             ShowEmpty("Failed to load playlist data." + Environment.NewLine + ex.Message);
         }
+        finally { if (version == _loadVersion) BtnRefresh.IsEnabled = true; }
+    }
+
+    private static List<PlaylistViewSummary> ReadPlaylists(string path, PlaylistNameResolver? names)
+    {
+        if (!File.Exists(path)) return new();
+        var doc = XDocument.Load(path);
+        var mixTags = doc.Descendants("MixTag")
+            .Where(x => !string.IsNullOrWhiteSpace((string?)x.Attribute("id")))
+            .GroupBy(x => (string)x.Attribute("id")!, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(x => x.Key, x => (string?)x.First().Attribute("name") ?? "", StringComparer.OrdinalIgnoreCase);
+        return doc.Descendants("Playlist")
+            .Where(x => !ParseBool((string?)x.Attribute("isDebug")))
+            .Select(x => ParsePlaylist(x, mixTags, names)).OfType<PlaylistViewSummary>().ToList();
     }
 
     private string GetPlaylistXmlPath() =>
@@ -585,13 +494,15 @@ public partial class Playlists : UserControl
 
     private void GroupExpander_Expanded(object sender, RoutedEventArgs e)
     {
-        if (sender is Expander { Tag: string tagId } && !string.IsNullOrWhiteSpace(tagId))
+        if (!string.IsNullOrWhiteSpace(TxtPlaylistSearch.Text)) return;
+        if (sender is Expander { Tag: string tagId })
             _expandedGroupIds.Add(tagId);
     }
 
     private void GroupExpander_Collapsed(object sender, RoutedEventArgs e)
     {
-        if (sender is Expander { Tag: string tagId } && !string.IsNullOrWhiteSpace(tagId))
+        if (!string.IsNullOrWhiteSpace(TxtPlaylistSearch.Text)) return;
+        if (sender is Expander { Tag: string tagId })
             _expandedGroupIds.Remove(tagId);
     }
 
@@ -613,86 +524,83 @@ public partial class Playlists : UserControl
 
     private void RefreshVisibleGroups()
     {
+        var selections = _visibleGroups.ToDictionary(x => x.TagId, x => x.SelectedEntry, StringComparer.OrdinalIgnoreCase);
         _visibleGroups.Clear();
 
         if (CboPlaylist.SelectedItem is not PlaylistViewSummary selected)
         {
+            TxtSearchSummary.Text = "";
             ShowEmpty("Select a playlist to view its hopper entries.");
             return;
         }
 
-        IEnumerable<PlaylistViewGroup> groups = selected.TagGroups;
-        if (_mode == PlaylistMode.Social)
-        {
-            groups = groups
-                .Where(x => _selectedTagIds.Count == 0 || _selectedTagIds.Contains(x.TagId))
-                .Select(x =>
+        var terms = TxtPlaylistSearch.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        // Text search only hides rows; it must not change their playlist weights.
+        var materialized = selected.TagGroups
+            .Where(x => _mode != PlaylistMode.Social || _selectedTagIds.Count == 0 || _selectedTagIds.Contains(x.TagId))
+            .Select(group =>
+            {
+                var eligible = group.Entries.Where(e => _selectedGames.Contains(e.GameDisplay)).ToList();
+                int weight = eligible.Sum(e => e.Weight);
+                foreach (var entry in eligible) entry.WeightShare = weight <= 0 ? 0 : (double)entry.Weight / weight;
+                var matches = eligible.Where(e => e.MatchesSearch(terms, group.DisplayName)).ToList();
+                var previousSelection = selections.GetValueOrDefault(group.TagId);
+                return new PlaylistViewGroup
                 {
-                    var filteredEntries = x.Entries
-                        .Where(e => _selectedGames.Contains(e.GameDisplay))
-                        .ToList();
-
-                    var filteredWeight = filteredEntries.Sum(e => e.Weight);
-                    foreach (var entry in filteredEntries)
-                        entry.WeightShare = filteredWeight <= 0 ? 0 : (double)entry.Weight / filteredWeight;
-
-                    return new PlaylistViewGroup
-                    {
-                        TagId = x.TagId,
-                        DisplayName = x.DisplayName,
-                        Subtitle = x.Subtitle,
-                        TotalWeight = filteredWeight,
-                        IsExpanded = _expandedGroupIds.Contains(x.TagId),
-                        Entries = filteredEntries
-                    };
-                })
-                .Where(x => x.Entries.Count > 0);
-        }
-        else
-        {
-            groups = groups
-                .Select(x =>
-                {
-                    var filteredEntries = x.Entries
-                        .Where(e => _selectedGames.Contains(e.GameDisplay))
-                        .ToList();
-
-                    var filteredWeight = filteredEntries.Sum(e => e.Weight);
-                    foreach (var entry in filteredEntries)
-                        entry.WeightShare = filteredWeight <= 0 ? 0 : (double)entry.Weight / filteredWeight;
-
-                    return new PlaylistViewGroup
-                    {
-                        TagId = x.TagId,
-                        DisplayName = x.DisplayName,
-                        Subtitle = x.Subtitle,
-                        TotalWeight = filteredWeight,
-                        IsExpanded = _expandedGroupIds.Contains(x.TagId),
-                        Entries = filteredEntries
-                    };
-                })
-                .Where(x => x.Entries.Count > 0);
-        }
-
-        var materialized = groups.OrderBy(x => x.DisplayName, StringComparer.OrdinalIgnoreCase).ToList();
+                    TagId = group.TagId,
+                    DisplayName = group.DisplayName,
+                    TotalWeight = weight,
+                    TotalEntryCount = eligible.Count,
+                    IsExpanded = terms.Length > 0 || _expandedGroupIds.Contains(group.TagId),
+                    SelectedEntry = previousSelection is not null && matches.Contains(previousSelection) ? previousSelection : null,
+                    Entries = matches
+                };
+            }).OrderBy(x => x.DisplayName, StringComparer.OrdinalIgnoreCase).ToList();
         var totalWeight = materialized.Sum(x => x.TotalWeight);
         foreach (var group in materialized)
             group.TotalPlaylistWeight = totalWeight;
-        foreach (var group in materialized)
+        foreach (var group in materialized.Where(x => x.Entries.Count > 0))
             _visibleGroups.Add(group);
+
+        int matchesCount = materialized.Sum(x => x.Entries.Count);
+        int eligibleCount = materialized.Sum(x => x.TotalEntryCount);
+        TxtSearchSummary.Text = terms.Length == 0 ? $"{eligibleCount:N0} entries" : $"{matchesCount:N0} of {eligibleCount:N0} entries match";
 
         TxtPlaylistName.Text = selected.SelectionName;
         TxtPlaylistSubtitle.Text = $"{selected.ModeLabel}  •  {selected.SizeLabel}  •  {selected.PlayerSummary}";
         TxtPlayerCount.Text = selected.EffectivePlayerCount;
         TxtPartySize.Text = selected.MaxPartySize;
         TxtTeamSize.Text = selected.TeamSizeDisplay;
-        TxtEntryCount.Text = materialized.Sum(x => x.Entries.Count).ToString();
-        TxtWeightTotal.Text = materialized.Sum(x => x.TotalWeight).ToString();
+        TxtEntryCount.Text = matchesCount.ToString();
+        TxtWeightTotal.Text = totalWeight.ToString();
 
         if (_visibleGroups.Count == 0)
-            ShowEmpty("No entries matched the current category selection.");
+        {
+            TxtEmpty.Text = terms.Length > 0 ? "No entries match your search. Try another name or clear the search." : "No entries matched the current game and category selection.";
+            EmptyState.Visibility = Visibility.Visible;
+        }
         else
             HideEmpty();
+    }
+
+    private void PlaylistSearch_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (BtnClearPlaylistSearch is null || TxtSearchSummary is null) return;
+        BtnClearPlaylistSearch.IsEnabled = TxtPlaylistSearch.Text.Length > 0;
+        RefreshVisibleGroups();
+    }
+
+    private void ClearPlaylistSearch_Click(object sender, RoutedEventArgs e)
+    {
+        TxtPlaylistSearch.Clear();
+        TxtPlaylistSearch.Focus();
+    }
+
+    private void PlaylistSearch_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Escape) return;
+        TxtPlaylistSearch.Clear();
+        e.Handled = true;
     }
 
     private void ApplyRotationFilters()
@@ -943,7 +851,7 @@ public partial class Playlists : UserControl
             ? PlaylistRotationStatus.Estimated
             : PlaylistRotationStatus.Confirmed;
 
-    private static PlaylistViewSummary? ParsePlaylist(XElement playlistElement, Dictionary<string, string> mixTags)
+    private static PlaylistViewSummary? ParsePlaylist(XElement playlistElement, Dictionary<string, string> mixTags, PlaylistNameResolver? names)
     {
         var id = (string?)playlistElement.Attribute("id") ?? "";
         if (string.IsNullOrWhiteSpace(id))
@@ -964,7 +872,7 @@ public partial class Playlists : UserControl
             .Select(x => (string?)x.Attribute("max_size"))
             .FirstOrDefault(x => !string.IsNullOrWhiteSpace(x)) ?? "1";
 
-        var entries = playlistElement.Elements("HopperEntry").Select(ParseEntry).ToList();
+        var entries = playlistElement.Elements("HopperEntry").Select(x => ParseEntry(x, names)).ToList();
         var groups = entries
             .GroupBy(x => x.TagId, StringComparer.OrdinalIgnoreCase)
             .Select(group =>
@@ -977,8 +885,7 @@ public partial class Playlists : UserControl
                 return new PlaylistViewGroup
                 {
                     TagId = group.Key,
-                    DisplayName = BuildTagDisplayName(group.Key, tagName),
-                    Subtitle = $"{group.First().CategoryDisplay}  •  {group.Count()} entries",
+                    DisplayName = string.IsNullOrWhiteSpace(group.Key) ? "Game types" : BuildTagDisplayName(group.Key, names?.Translate("unknown", tagName) ?? tagName),
                     TotalWeight = totalWeight,
                     Entries = group.OrderByDescending(x => x.Weight).ThenBy(x => x.MapDisplay, StringComparer.OrdinalIgnoreCase).ToList()
                 };
@@ -1003,7 +910,7 @@ public partial class Playlists : UserControl
         };
     }
 
-    private static PlaylistViewEntry ParseEntry(XElement entry)
+    private static PlaylistViewEntry ParseEntry(XElement entry, PlaylistNameResolver? names)
     {
         var mapId = (string?)entry.Attribute("map") ?? "";
         var gameVariant = (string?)entry.Attribute("game_variant") ?? "";
@@ -1011,10 +918,14 @@ public partial class Playlists : UserControl
         var tagId = (string?)entry.Attribute("tag") ?? "";
         var category = (string?)entry.Attribute("category") ?? "";
         var weight = int.TryParse((string?)entry.Attribute("weight"), out var parsedWeight) ? parsedWeight : 0;
-        var gameKey = InferGameKey(mapId, gameVariant);
-
-        var strippedMap = mapId.Replace("_map_id_", "", StringComparison.OrdinalIgnoreCase);
-        strippedMap = strippedMap.Replace($"{gameKey}_", "", StringComparison.OrdinalIgnoreCase);
+        var gameKey = PlaylistNameResolver.InferGame(mapId, gameVariant);
+        var insertion = (string?)entry.Attribute("insertionPoint") ?? "";
+        var baseMap = names?.ResolveMap(gameKey, mapId, insertion)
+            ?? new PlaylistName(PlaylistNameResolver.FormatIdentifier(mapId), mapId, "Not loaded", false);
+        var mapName = names?.ResolveVariant(gameKey, mapVariant, true)
+            ?? new PlaylistName(PlaylistNameResolver.FormatIdentifier(mapVariant), mapVariant, "Not loaded", false);
+        var modeName = names?.ResolveVariant(gameKey, gameVariant, false)
+            ?? new PlaylistName(PlaylistNameResolver.FormatIdentifier(gameVariant), gameVariant, "Not loaded", false);
 
         return new PlaylistViewEntry
         {
@@ -1022,25 +933,16 @@ public partial class Playlists : UserControl
             Category = category,
             Weight = weight,
             MapId = mapId,
-            MapDisplay = ResolvePlaylistMapName(gameKey, strippedMap),
+            MapDisplay = string.IsNullOrWhiteSpace(mapVariant) ? baseMap.DisplayName : mapName.DisplayName,
+            BaseMapName = baseMap,
+            MapVariantName = mapName,
+            GameVariantName = modeName,
+            InsertionPoint = insertion,
             MapVariant = mapVariant,
             GameVariant = gameVariant,
             GameKey = gameKey,
             TagDisplay = BuildTagDisplayName(tagId, "")
         };
-    }
-
-    private static string InferGameKey(string mapId, string gameVariant)
-    {
-        var source = $"{mapId} {gameVariant}".ToLowerInvariant();
-        if (source.Contains("haloreach") || source.StartsWith("hr_")) return "haloreach";
-        if (source.Contains("groundhog") || source.Contains("halo2a") || source.StartsWith("h2a_")) return "halo2a";
-        if (source.Contains("halo3odst") || source.StartsWith("odst_")) return "halo3odst";
-        if (source.Contains("halo4") || source.StartsWith("h4_")) return "halo4";
-        if (source.Contains("halo3") || source.StartsWith("h3_")) return "halo3";
-        if (source.Contains("halo2") || source.StartsWith("h2_")) return "halo2";
-        if (source.Contains("halo1") || source.StartsWith("h1_")) return "halo1";
-        return "unknown";
     }
 
     private static string BuildTagDisplayName(string tagId, string mixTagName)
@@ -1058,91 +960,6 @@ public partial class Playlists : UserControl
             return BeautifyToken(mixTagName);
         return cleaned;
     }
-
-    private static string ResolvePlaylistMapName(string gameKey, string rawMapId)
-    {
-        if (gameKey.Equals("halo3", StringComparison.OrdinalIgnoreCase))
-        {
-            foreach (var (prefix, displayName) in H3Prefixes)
-                if (rawMapId.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                    return displayName;
-        }
-
-        if (TryResolveKnownMapName(gameKey, rawMapId, out var resolved))
-            return resolved;
-
-        return BeautifyToken(rawMapId);
-    }
-
-    private static bool TryResolveKnownMapName(string gameKey, string rawName, out string displayName)
-    {
-        displayName = "";
-        if (!KnownMapFiles.TryGetValue(gameKey, out var knownMaps))
-            return false;
-
-        var candidates = BuildLookupCandidates(rawName);
-        var bestMatch = knownMaps
-            .Select(map => new
-            {
-                map.DisplayName,
-                MapId = NormalizeLookupKey(map.MapId),
-                Score = candidates
-                    .Where(candidate => MatchesMapId(candidate, map.MapId))
-                    .Select(candidate => NormalizeLookupKey(candidate).Length)
-                    .DefaultIfEmpty(0)
-                    .Max()
-            })
-            .Where(match => match.Score > 0)
-            .OrderByDescending(match => match.Score)
-            .ThenByDescending(match => match.MapId.Length)
-            .FirstOrDefault();
-
-        if (bestMatch is null)
-            return false;
-
-        displayName = bestMatch.DisplayName;
-        return true;
-    }
-
-    private static List<string> BuildLookupCandidates(string rawName)
-    {
-        var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        void AddCandidate(string? value)
-        {
-            if (string.IsNullOrWhiteSpace(value)) return;
-            var trimmed = value.Trim('_', '-', ' ');
-            if (!string.IsNullOrWhiteSpace(trimmed))
-                candidates.Add(trimmed);
-        }
-
-        AddCandidate(rawName);
-        var stripped = Regex.Replace(rawName, @"(?i)\bmglo[-_]*\d+\b", "_");
-        AddCandidate(stripped);
-
-        foreach (var prefix in new[] { "asq_", "dlc_", "mp_", "ffa_", "coop_", "ms_", "_map_id_" })
-        {
-            if (stripped.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                AddCandidate(stripped[prefix.Length..]);
-        }
-
-        foreach (var token in stripped.Split(['_', '-'], StringSplitOptions.RemoveEmptyEntries))
-            AddCandidate(token);
-
-        return candidates.ToList();
-    }
-
-    private static bool MatchesMapId(string candidate, string mapId)
-    {
-        var normalizedCandidate = NormalizeLookupKey(candidate);
-        var normalizedMapId = NormalizeLookupKey(mapId);
-        return normalizedCandidate.Equals(normalizedMapId, StringComparison.OrdinalIgnoreCase)
-            || normalizedCandidate.EndsWith(normalizedMapId, StringComparison.OrdinalIgnoreCase)
-            || normalizedMapId.EndsWith(normalizedCandidate, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string NormalizeLookupKey(string value) =>
-        Regex.Replace(value ?? "", @"[^a-z0-9]", "", RegexOptions.IgnoreCase).ToLowerInvariant();
 
     private static string BeautifyToken(string raw)
     {
@@ -1365,20 +1182,28 @@ public sealed record MatchmakingHopperDefinition(
     string Mode,
     string Size);
 
-internal sealed class PlaylistViewGroup
+internal sealed class PlaylistViewGroup : INotifyPropertyChanged
 {
     public string TagId { get; init; } = "";
     public string DisplayName { get; init; } = "";
-    public string Subtitle { get; init; } = "";
     public int TotalWeight { get; init; }
     public int TotalPlaylistWeight { get; set; }
     public bool IsExpanded { get; set; }
     public List<PlaylistViewEntry> Entries { get; init; } = new();
-    public string EntrySummary => $"{Entries.Count} entries";
-    public string HeaderSummary => $"{Subtitle}  •  {Entries.Count} entries";
+    public int TotalEntryCount { get; init; }
+    public string HeaderSummary => TotalEntryCount > Entries.Count
+        ? $"{Entries.Count:N0} of {TotalEntryCount:N0} entries · {TotalWeight:N0} group weight"
+        : $"{Entries.Count:N0} entries · {TotalWeight:N0} total weight";
     public string HeaderWeightDisplay => TotalPlaylistWeight <= 0
-        ? TotalWeight.ToString()
-        : $"{(double)TotalWeight / TotalPlaylistWeight * 100:F1}%  •  {TotalWeight}";
+        ? "0.0%"
+        : $"{(double)TotalWeight / TotalPlaylistWeight * 100:F1}%";
+    private PlaylistViewEntry? _selectedEntry;
+    public PlaylistViewEntry? SelectedEntry
+    {
+        get => _selectedEntry;
+        set { if (_selectedEntry == value) return; _selectedEntry = value; PropertyChanged?.Invoke(this, new(nameof(SelectedEntry))); }
+    }
+    public event PropertyChangedEventHandler? PropertyChanged;
 }
 
 internal sealed class PlaylistViewEntry
@@ -1392,11 +1217,41 @@ internal sealed class PlaylistViewEntry
     public string MapVariant { get; init; } = "";
     public string GameVariant { get; init; } = "";
     public string GameKey { get; init; } = "";
+    public string InsertionPoint { get; init; } = "";
+    public PlaylistName BaseMapName { get; init; } = new("Unknown", "", "Not loaded", false);
+    public PlaylistName MapVariantName { get; init; } = new("Unknown", "", "Not loaded", false);
+    public PlaylistName GameVariantName { get; init; } = new("Unknown", "", "Not loaded", false);
     public double WeightShare { get; set; }
 
     public string WeightShareDisplay => $"{WeightShare * 100:F1}%";
-    public string MapVariantDisplay => string.IsNullOrWhiteSpace(MapVariant) ? "-" : MapVariant;
-    public string CategoryDisplay => string.IsNullOrWhiteSpace(Category) ? "-" : Category.Replace("GameCategory_", "");
+    public string GameTypeDisplay => GameVariantName.DisplayName;
+    public string WeightDisplay => $"wt. {Weight:N0}";
+    public string MapContext => string.IsNullOrWhiteSpace(MapVariant) ? "No map variant specified" : $"Base: {BaseMapName.DisplayName}";
+    public string GameNameStatus => GameVariantName.IsResolved ? $"{CategoryDisplay} category" : $"{CategoryDisplay} · name fallback";
+    public string MapNameStatus => (!BaseMapName.IsResolved || (!string.IsNullOrWhiteSpace(MapVariant) && !MapVariantName.IsResolved))
+        ? $"{MapContext} · name fallback" : MapContext;
+    public bool HasNameFallback => !BaseMapName.IsResolved || !GameVariantName.IsResolved
+        || (!string.IsNullOrWhiteSpace(MapVariant) && !MapVariantName.IsResolved);
+    public string DetailHeading => $"{GameTypeDisplay} · {MapDisplay}";
+    public string DetailStatus => HasNameFallback ? "Includes a name fallback" : "Names resolved from MCC files";
+    public string MapTitleDetail => string.IsNullOrWhiteSpace(MapVariant) ? BaseMapName.OriginalTitle : MapVariantName.OriginalTitle;
+    public string MapSourceDetail => string.IsNullOrWhiteSpace(MapVariant) ? BaseMapName.Source : MapVariantName.Source;
+    public string MapIdDetail => string.IsNullOrWhiteSpace(InsertionPoint) ? MapId : $"{MapId} · insertion {InsertionPoint}";
+    public string CategoryDisplay => Category.Replace("GameCategory_", "", StringComparison.OrdinalIgnoreCase) switch
+    {
+        "CTF" => "Capture the Flag", "KOTH" => "King of the Hill", "" => "Unspecified", var category => category
+    };
+
+    private string? _searchText;
+    public bool MatchesSearch(IReadOnlyList<string> terms, string groupName)
+    {
+        if (terms.Count == 0) return true;
+        _searchText ??= string.Join(" ", GameTypeDisplay, MapDisplay, BaseMapName.DisplayName,
+            GameDisplay, CategoryDisplay, GameVariant, MapVariant, MapId,
+            GameVariantName.OriginalTitle, MapVariantName.OriginalTitle);
+        return terms.All(term => _searchText.Contains(term, StringComparison.OrdinalIgnoreCase)
+            || groupName.Contains(term, StringComparison.OrdinalIgnoreCase));
+    }
 
     public string GameDisplay => GameKey switch
     {

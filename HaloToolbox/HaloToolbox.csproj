@@ -25,6 +25,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Tools\launch-mcc-token-lifeline.ps1"
+                      LogicalName="HaloToolbox.Tools.launch-mcc-token-lifeline.ps1" />
     <EmbeddedResource Include="Data\playlist-rotations.csv"
                       LogicalName="HaloToolbox.Data.playlist-rotations.csv" />
     <EmbeddedResource Include="Resources\Vpn\world-countries-lowres.geojson"

@@ -478,6 +478,12 @@ public partial class GameNetworkStatsOverlayWindow : Window
                   $"{DefaultText(snapshot.MatchmakingPlaylistName, "this playlist")} across " +
                   DefaultText(snapshot.MatchmakingSearchScope, "all gametypes")
                 : $"elapsed {elapsed / 60}:{elapsed % 60:00}";
+            if (snapshot.MatchmakingSearchRank is double searchRank)
+            {
+                string rankText = $"Submitted rank {searchRank:0.##} · ";
+                WaitPopulationModernText.Text = rankText + WaitPopulationModernText.Text;
+                WaitDetailText.Text = rankText + WaitDetailText.Text;
+            }
         }
 
         if (_component != "session")

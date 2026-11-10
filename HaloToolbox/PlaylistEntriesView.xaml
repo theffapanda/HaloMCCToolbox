@@ -1,0 +1,224 @@
+<UserControl x:Class="HaloToolbox.PlaylistEntriesView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             FontFamily="Segoe UI" FontSize="13" Foreground="{DynamicResource TextBrush}">
+    <UserControl.Resources>
+        <Style x:Key="Secondary" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="Margin" Value="0,4,0,0"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+        </Style>
+        <Style x:Key="DetailValue" TargetType="TextBlock">
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="Margin" Value="0,4,0,14"/>
+        </Style>
+        <Style x:Key="SettingsCards" TargetType="ItemsControl">
+            <Setter Property="Margin" Value="0,10,0,0"/>
+            <Setter Property="ItemsPanel">
+                <Setter.Value><ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate></Setter.Value>
+            </Setter>
+            <Setter Property="ItemTemplate">
+                <Setter.Value>
+                    <DataTemplate>
+                        <Border Width="170" MinHeight="65" Margin="0,0,10,10" Padding="12,8"
+                                Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="3">
+                            <StackPanel>
+                                <TextBlock Text="{Binding Label}" Style="{StaticResource Secondary}" Margin="0"/>
+                                <TextBlock Text="{Binding Value}" TextWrapping="Wrap" FontWeight="SemiBold" Margin="0,5,0,0"/>
+                            </StackPanel>
+                        </Border>
+                    </DataTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="EntryCell" TargetType="DataGridCell">
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="DataGridCell">
+                        <Border x:Name="CellBorder" BorderThickness="1" BorderBrush="Transparent" Padding="14,10" Background="{TemplateBinding Background}">
+                            <ContentPresenter VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                <Setter TargetName="CellBorder" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="EntryHeader" TargetType="DataGridColumnHeader">
+            <Setter Property="Background" Value="{DynamicResource PanelBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
+            <Setter Property="BorderThickness" Value="0,0,0,1"/>
+            <Setter Property="Padding" Value="15,10"/>
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="FontWeight" Value="Normal"/>
+        </Style>
+    </UserControl.Resources>
+    <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="5">
+        <StackPanel>
+            <DataGrid x:Name="EntryGrid" ItemsSource="{Binding Entries}" SelectedItem="{Binding SelectedEntry, Mode=TwoWay}"
+                      AutomationProperties.Name="Playlist game types and maps"
+                      AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False" CanUserDeleteRows="False"
+                      CanUserReorderColumns="False" CanUserResizeRows="False" CanUserSortColumns="False"
+                      HeadersVisibility="Column" RowHeaderWidth="0" SelectionMode="Single" SelectionUnit="FullRow"
+                      MaxHeight="480" MinRowHeight="60" BorderThickness="0" Background="{DynamicResource SurfaceBrush}"
+                      Foreground="{DynamicResource TextBrush}" GridLinesVisibility="Horizontal"
+                      HorizontalGridLinesBrush="{DynamicResource BorderBrush}"
+                      CellStyle="{StaticResource EntryCell}" ColumnHeaderStyle="{StaticResource EntryHeader}"
+                      EnableRowVirtualization="True" EnableColumnVirtualization="True"
+                      ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Auto">
+                <DataGrid.Resources>
+                    <Style TargetType="ScrollBar" BasedOn="{StaticResource FlatScrollBar}">
+                        <Style.Triggers>
+                            <Trigger Property="Orientation" Value="Horizontal">
+                                <Setter Property="Width" Value="Auto"/>
+                                <Setter Property="Height" Value="8"/>
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="ScrollBar">
+                                            <Track x:Name="PART_Track" IsDirectionReversed="False">
+                                                <Track.Thumb>
+                                                    <Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border Background="{DynamicResource BorderBrush}" CornerRadius="3"/></ControlTemplate></Thumb.Template></Thumb>
+                                                </Track.Thumb>
+                                            </Track>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Trigger>
+                        </Style.Triggers>
+                    </Style>
+                </DataGrid.Resources>
+                <DataGrid.RowStyle>
+                    <Style TargetType="DataGridRow">
+                        <Setter Property="Background" Value="Transparent"/>
+                        <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+                        <Style.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Background" Value="{DynamicResource StatsHoverRowBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter Property="Background" Value="{DynamicResource ComboSelectedBrush}"/>
+                            </Trigger>
+                        </Style.Triggers>
+                    </Style>
+                </DataGrid.RowStyle>
+                <DataGrid.Columns>
+                    <DataGridTemplateColumn Header="Game type" Width="1.3*" MinWidth="155">
+                        <DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate>
+                                <StackPanel>
+                                    <TextBlock Text="{Binding GameTypeDisplay}" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                    <TextBlock Text="{Binding GameNameStatus}" Style="{StaticResource Secondary}"/>
+                                </StackPanel>
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellTemplate>
+                    </DataGridTemplateColumn>
+                    <DataGridTemplateColumn Header="Map / variant" Width="1.5*" MinWidth="170">
+                        <DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate>
+                                <StackPanel>
+                                    <TextBlock Text="{Binding MapDisplay}" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                    <TextBlock Text="{Binding MapNameStatus}" Style="{StaticResource Secondary}"/>
+                                </StackPanel>
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellTemplate>
+                    </DataGridTemplateColumn>
+                    <DataGridTemplateColumn Header="Game" Width="110">
+                        <DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate>
+                                <Grid>
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="10"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                    <Ellipse Width="5" Height="5" Fill="{Binding GameBrush}" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                                    <TextBlock Grid.Column="1" Text="{Binding GameDisplay}" Foreground="{DynamicResource TextBrush}" TextWrapping="Wrap" FontSize="12"/>
+                                </Grid>
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellTemplate>
+                    </DataGridTemplateColumn>
+                    <DataGridTemplateColumn Header="Group share" Width="108">
+                        <DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate>
+                                <StackPanel HorizontalAlignment="Right">
+                                    <TextBlock Text="{Binding WeightShareDisplay}" FontWeight="SemiBold" TextAlignment="Right"/>
+                                    <TextBlock Text="{Binding WeightDisplay}" Style="{StaticResource Secondary}" TextAlignment="Right"/>
+                                </StackPanel>
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellTemplate>
+                    </DataGridTemplateColumn>
+                </DataGrid.Columns>
+            </DataGrid>
+            <WrapPanel Margin="15,12">
+                <TextBlock Text="Select an entry for match settings and source details" Margin="0,0,22,0" FontSize="11" Foreground="{DynamicResource MutedBrush}"/>
+                <TextBlock Text="Share uses group weight before text search" FontSize="11" Foreground="{DynamicResource MutedBrush}" ToolTip="Entry weight divided by group weight for the selected games. Searching does not change the shares."/>
+            </WrapPanel>
+            <ContentControl Content="{Binding SelectedEntry}" HorizontalContentAlignment="Stretch">
+                <ContentControl.Style>
+                    <Style TargetType="ContentControl">
+                        <Style.Triggers>
+                            <Trigger Property="Content" Value="{x:Null}"><Setter Property="Visibility" Value="Collapsed"/></Trigger>
+                        </Style.Triggers>
+                    </Style>
+                </ContentControl.Style>
+                <ContentControl.ContentTemplate>
+                    <DataTemplate>
+                        <Border Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,1,0,0" Padding="16">
+                            <StackPanel>
+                                <TextBlock Text="{Binding DetailHeading}" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                <TextBlock Text="{Binding DetailStatus}" Style="{StaticResource Secondary}" Margin="0,4,0,16"/>
+                                <TextBlock Text="MATCH SETTINGS" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource AccentBrush}"/>
+                                <ItemsControl ItemsSource="{Binding GameVariantName.MatchSettings.Items}" Style="{StaticResource SettingsCards}"/>
+                                <StackPanel>
+                                    <StackPanel.Style>
+                                        <Style TargetType="StackPanel">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding GameVariantName.MatchSettings.HasPlayerDetails}" Value="False">
+                                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </StackPanel.Style>
+                                    <TextBlock Text="STARTING WEAPONS &amp; LOADOUTS" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource AccentBrush}" Margin="0,8,0,0"/>
+                                    <ItemsControl ItemsSource="{Binding GameVariantName.MatchSettings.StartingEquipment}" Style="{StaticResource SettingsCards}"/>
+                                    <Expander Header="Player traits" Foreground="{DynamicResource TextBrush}" Margin="0,4,0,12">
+                                        <ItemsControl ItemsSource="{Binding GameVariantName.MatchSettings.PlayerTraits}" Style="{StaticResource SettingsCards}"/>
+                                    </Expander>
+                                    <TextBlock Text="Base settings. Default values inherit the game's rules or selected loadout. Modes, objectives and powerups can change weapons and traits during play."
+                                               Style="{StaticResource Secondary}" Margin="0,0,0,8"/>
+                                </StackPanel>
+                                <TextBlock Text="{Binding GameVariantName.MatchSettings.Status}" Style="{StaticResource Secondary}" Margin="0,0,0,16"/>
+                                <Expander Header="Source details" Foreground="{DynamicResource MutedBrush}">
+                                <Grid>
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="20"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                    <StackPanel>
+                                        <TextBlock Text="Embedded game type title" Style="{StaticResource Secondary}"/>
+                                        <TextBlock Text="{Binding GameVariantName.OriginalTitle}" Style="{StaticResource DetailValue}"/>
+                                        <TextBlock Text="Game variant source" Style="{StaticResource Secondary}"/>
+                                        <TextBlock Text="{Binding GameVariantName.Source}" Style="{StaticResource DetailValue}" FontFamily="Consolas" FontSize="11"/>
+                                        <TextBlock Text="Underlying category" Style="{StaticResource Secondary}"/>
+                                        <TextBlock Text="{Binding CategoryDisplay}" Style="{StaticResource DetailValue}"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="2">
+                                        <TextBlock Text="Original map title / localization key" Style="{StaticResource Secondary}"/>
+                                        <TextBlock Text="{Binding MapTitleDetail}" Style="{StaticResource DetailValue}"/>
+                                        <TextBlock Text="Map name source" Style="{StaticResource Secondary}"/>
+                                        <TextBlock Text="{Binding MapSourceDetail}" Style="{StaticResource DetailValue}" FontFamily="Consolas" FontSize="11"/>
+                                        <TextBlock Text="Base map identifier" Style="{StaticResource Secondary}"/>
+                                        <TextBlock Text="{Binding MapIdDetail}" Style="{StaticResource DetailValue}" FontFamily="Consolas" FontSize="11"/>
+                                        <TextBlock Text="{Binding BaseMapName.Source}" Style="{StaticResource Secondary}"/>
+                                    </StackPanel>
+                                </Grid>
+                                </Expander>
+                            </StackPanel>
+                        </Border>
+                    </DataTemplate>
+                </ContentControl.ContentTemplate>
+            </ContentControl>
+        </StackPanel>
+    </Border>
+</UserControl>

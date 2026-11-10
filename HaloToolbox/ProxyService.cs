@@ -1,12 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -25,7 +27,6 @@ public class ProxyService : IDisposable
 {
     private const string BanProcessorHost = "banprocessor.svc.halowaypoint.com";
     private const string BanSummaryPath = "/hmcc/bansummary";
-
     // ── Configuration ─────────────────────────────────────────────────────────
     public const int DefaultPort = 8888;
     public const string DefaultProxyAddress = "127.0.0.1:8888";
@@ -66,6 +67,7 @@ public class ProxyService : IDisposable
     public event EventHandler<SmartMatchWaitEstimate>? OnSmartMatchWaitEstimateChanged;
     public event EventHandler? OnSmartMatchWaitCancelled;
     public event EventHandler? BanSpartanTokenChanged;
+    public event EventHandler<PopulationAuthorizationSnapshot>? PopulationAuthorizationChanged;
 
     private readonly object _banSpartanTokenLock = new();
     private readonly object _smartMatchAuthLock = new();
@@ -73,12 +75,35 @@ public class ProxyService : IDisposable
     private string _smartMatchServiceConfigId = "";
     private DateTimeOffset _smartMatchAuthCapturedAtUtc;
     private string _smartMatchAuthSourceHost = "";
+    private DateTimeOffset? _smartMatchNotAfterUtc;
+    private readonly Dictionary<string, DateTimeOffset> _xstsNotAfterByTokenFingerprint = new(StringComparer.Ordinal);
     private string _latestBanSpartanToken = "";
     private DateTimeOffset _latestBanSpartanTokenCapturedAtUtc;
     private string _latestBanSpartanTokenSourceHost = "";
 
     // In-memory copy of the saved matchmaking session — used for session discovery injection
     private SavedHandleInfo? _lastMatchSession;
+    private readonly object _matchActivationLock = new();
+    private readonly ConditionalWeakTable<ProxyCaptureEntry, PendingMatchActivation> _pendingMatchActivations = new();
+    private long _matchActivationGeneration;
+    private long _matchActivationRequestSequence;
+    private long _lastConfirmedMatchActivationSequence;
+    private sealed record MatchActivationRequestStamp(long Generation, long Sequence);
+    private sealed record PendingMatchActivation(
+        MatchActivationRequestStamp Stamp,
+        string Url,
+        Dictionary<string, string> RequestHeaders,
+        string RequestBody,
+        SavedHandleInfo RequestContext);
+    private readonly ConditionalWeakTable<ProxyCaptureEntry, MatchRosterReadStamp> _matchRosterReads = new();
+    private sealed record MatchRosterReadStamp(long Generation, string PlayerXuid);
+    private sealed record MatchActivationRoster(
+        long Generation, string PlayerXuid, string Scid, string TemplateName, string SessionName,
+        string Body, string ETag, DateTime ObservedAt);
+    private sealed record ProtectedMatchReservation(
+        PendingMatchActivation Activation, MatchActivationRoster Roster, DateTime ExpiresAt);
+    private MatchActivationRoster? _latestActivationRoster;
+    private ProtectedMatchReservation? _protectedMatchReservation;
 
     // Last observed squad session state — drives solo vs party handling and UI labeling.
     private RejoinSquadState? _lastSquadState;
@@ -90,6 +115,9 @@ public class ProxyService : IDisposable
     // Cleared by ClearSavedMatchSession() or after timeout (5 minutes).
     private bool _pendingCrashRestore;
     private DateTime _pendingCrashRestoreStartedAt = DateTime.MinValue;
+    // Separate causal boundary from the timeout clock: a queued exit may be
+    // processed well after its physical time, including after a second exit.
+    private DateTime _pendingCrashRestoreBoundaryAt = DateTime.MinValue;
     private bool _jitHandleDone;    // prevents repeating activity handle POST
     private bool _jitPutDone;       // prevents repeating PUT /members/me
     private const int CRASH_RESTORE_TIMEOUT_MINUTES = 5;
@@ -144,6 +172,17 @@ public class ProxyService : IDisposable
     private List<string> _restoreChangeTypes = new();
     private int _restoreObservedSquadMemberCount;
     private Dictionary<string, string> _restoreMpsdRequestHeaders = new(StringComparer.OrdinalIgnoreCase);
+    private long _localRestoreIdentityGeneration;
+    private TaskCompletionSource<LocalRestoreIdentity?>? _localRestoreIdentityReady;
+    private readonly ConditionalWeakTable<ProxyCaptureEntry, LocalRestoreRequestStamp> _localRestoreRequests = new();
+    private sealed record LocalRestoreRequestStamp(long Generation);
+    private BlockedLeaveMatchSnapshot? _blockedLeaveMatchSnapshot;
+    private sealed record BlockedLeaveMatchSnapshot(
+        long Generation, string Url, string PlayerXuid, string Body, string ETag);
+    private sealed record LocalRestoreIdentity(
+        long Generation, string Scid, string TemplateName, string SessionName,
+        string PlayerXuid, string ConnectionGuid, string SubscriptionId,
+        string[] ChangeTypes, int MemberCount, string Gamertag, DateTime SavedAt);
 
     private sealed record SynchronizedMatchSnapshot(string Body, string ETag);
 
@@ -207,6 +246,7 @@ public class ProxyService : IDisposable
 
         bool changed;
         string scid;
+        DateTimeOffset? notAfterUtc;
         lock (_smartMatchAuthLock)
         {
             // MCC may retry with the rejected token before it obtains a replacement.
@@ -216,15 +256,37 @@ public class ProxyService : IDisposable
                 ? _smartMatchServiceConfigId
                 : serviceConfigId;
             _smartMatchRequestHeaders.TryGetValue("Authorization", out string? existingAuthorization);
+            bool authorizationChanged = !string.Equals(existingAuthorization, authorization, StringComparison.Ordinal);
+            notAfterUtc = _smartMatchNotAfterUtc;
+            if (TryGetXstsTokenFingerprint(authorization, out string tokenFingerprint) &&
+                _xstsNotAfterByTokenFingerprint.TryGetValue(tokenFingerprint, out DateTimeOffset matchedNotAfter))
+            {
+                notAfterUtc = matchedNotAfter;
+            }
+            else if (authorizationChanged)
+            {
+                notAfterUtc = null;
+            }
             changed = !string.Equals(existingAuthorization, authorization, StringComparison.Ordinal) ||
-                      !string.Equals(_smartMatchServiceConfigId, scid, StringComparison.OrdinalIgnoreCase);
+                      !string.Equals(_smartMatchServiceConfigId, scid, StringComparison.OrdinalIgnoreCase) ||
+                      _smartMatchNotAfterUtc != notAfterUtc;
 
             _smartMatchRequestHeaders = reusableHeaders;
             _smartMatchServiceConfigId = scid;
             _smartMatchAuthCapturedAtUtc = capturedAtUtc;
             _smartMatchAuthSourceHost = sourceHost;
+            _smartMatchNotAfterUtc = notAfterUtc;
             if (changed && !string.IsNullOrWhiteSpace(scid))
-                PersistSmartMatchAuthorization(authorization, reusableHeaders, scid, capturedAtUtc, sourceHost);
+                PersistSmartMatchAuthorization(authorization, reusableHeaders, scid, capturedAtUtc, sourceHost, notAfterUtc);
+        }
+
+        if (changed && !string.IsNullOrWhiteSpace(scid))
+        {
+            if (notAfterUtc is not null)
+                RejoinFixDiagnostics.Info("xsts-probe", "Matched XSTS NotAfter to the newly captured population authorization.");
+            PopulationAuthorizationChanged?.Invoke(
+                this,
+                new PopulationAuthorizationSnapshot(authorization, scid, capturedAtUtc, notAfterUtc));
         }
     }
 
@@ -233,7 +295,8 @@ public class ProxyService : IDisposable
         IReadOnlyDictionary<string, string> headers,
         string serviceConfigId,
         DateTimeOffset capturedAtUtc,
-        string sourceHost)
+        string sourceHost,
+        DateTimeOffset? notAfterUtc)
     {
         try
         {
@@ -246,6 +309,7 @@ public class ProxyService : IDisposable
                     DataProtectionScope.CurrentUser)),
                 ServiceConfigId = serviceConfigId,
                 CapturedAtUtc = capturedAtUtc,
+                NotAfterUtc = notAfterUtc,
                 SourceHost = sourceHost,
                 AcceptLanguage = headers.TryGetValue("Accept-Language", out string? acceptLanguage)
                     ? acceptLanguage
@@ -306,6 +370,7 @@ public class ProxyService : IDisposable
                 _smartMatchServiceConfigId = payload.ServiceConfigId;
                 _smartMatchAuthCapturedAtUtc = payload.CapturedAtUtc;
                 _smartMatchAuthSourceHost = payload.SourceHost;
+                _smartMatchNotAfterUtc = payload.NotAfterUtc;
             }
 
             RejoinFixDiagnostics.Info("smartmatch", "Loaded encrypted population authorization from disk.");
@@ -371,6 +436,7 @@ public class ProxyService : IDisposable
             // resume population polling without waiting for another /serviceconfigs request.
             _smartMatchAuthCapturedAtUtc = default;
             _smartMatchAuthSourceHost = "";
+            _smartMatchNotAfterUtc = null;
             _rejectedPopulationAuthorization = currentAuthorization;
             // Keep deletion under the capture lock so it cannot delete a newer token's cache.
             try { File.Delete(RejoinFixPaths.SmartMatchAuthFile); } catch { }
@@ -384,6 +450,7 @@ public class ProxyService : IDisposable
         public string ProtectedAuthorization { get; set; } = "";
         public string ServiceConfigId { get; set; } = "";
         public DateTimeOffset CapturedAtUtc { get; set; }
+        public DateTimeOffset? NotAfterUtc { get; set; }
         public string SourceHost { get; set; } = "";
         public string AcceptLanguage { get; set; } = "";
         public string UserAgent { get; set; } = "";
@@ -608,65 +675,106 @@ public class ProxyService : IDisposable
     /// <summary>Signals that MCC just crashed and we should force-inject on next discovery.</summary>
     public void SetPendingCrashRestore(SavedHandleInfo? matchSession = null)
     {
-        _pendingCrashRestore = true;
-        _pendingCrashRestoreStartedAt = DateTime.UtcNow;  // Start timeout clock
-        _jitHandleDone = false;
-        _jitPutDone = false;
-        _cachedInjectedMatchBody = null;
-        _cachedInjectedMatchEtag = "";
-        _blockMatchLeave = true;
-
-        // RACE CONDITION FIX: Accept matchSession parameter from caller (MainWindow)
-        // to ensure we don't rely on _lastMatchSession timing. Prefer the stronger
-        // restore source so a post-crash solo-looking capture cannot replace a
-        // pre-crash squad capture.
-        if (matchSession is not null &&
-            (_lastMatchSession is null || IsBetterRestoreSource(matchSession, _lastMatchSession)))
+        lock (_matchActivationLock)
         {
-            _lastMatchSession = matchSession;
-            RejoinFixDiagnostics.Info("restore", $"Recovered saved match session from UI state: {matchSession.TemplateName}/{matchSession.SessionShort}");
-            Debug.WriteLine($"[RESTORE] Match session restored from parameter: {matchSession.TemplateName}/{matchSession.SessionShort}");
+            // Two request callbacks can infer the same restart concurrently.
+            // Ensure must preserve the first replacement identity and generation.
+            if (_pendingCrashRestore || _stopRequested)
+                return;
+            ArmCrashRestoreLocked(matchSession, DateTime.UtcNow);
         }
+    }
 
-        // Enable aggressive ghost session mode
-        if (_lastMatchSession is not null)
+    internal RejoinExitArmResult ArmCrashRestoreFromProcessExit(
+        SavedHandleInfo matchSession, MccExitObservation exit)
+    {
+        lock (_matchActivationLock)
         {
-            if (string.IsNullOrWhiteSpace(_playerXuid) &&
-                !string.IsNullOrWhiteSpace(_lastMatchSession.PlayerXuid))
+            if (_stopRequested)
+                return RejoinExitArmResult.AlreadyCovered;
+            // The UI's disk read can race a newly confirmed activation. The
+            // current service-confirmed target wins over that older snapshot.
+            var target = _lastMatchSession ?? matchSession;
+            var result = RejoinRestoreLifetime.DecideExit(exit, target.SavedAt,
+                _pendingCrashRestore, _pendingCrashRestoreBoundaryAt);
+            if (result != RejoinExitArmResult.Armed)
+                return result;
+            ArmCrashRestoreLocked(target, exit.ExitedAtUtc ?? exit.ObservedAtUtc);
+            return RejoinExitArmResult.Armed;
+        }
+    }
+
+    // Caller holds _matchActivationLock. Only a new, established process
+    // boundary may replace an already pending identity generation.
+    private void ArmCrashRestoreLocked(SavedHandleInfo? matchSession, DateTime boundaryAtUtc)
+    {
+            CancelLocalRestoreIdentityReadiness();
+            _protectedMatchReservation = null;
+            _latestActivationRoster = null;
+            _matchRosterReads.Clear();
+            _pendingCrashRestore = true;
+            _pendingCrashRestoreStartedAt = DateTime.UtcNow;  // Start timeout clock
+            _pendingCrashRestoreBoundaryAt = boundaryAtUtc;
+            _jitHandleDone = false;
+            _jitPutDone = false;
+            _cachedInjectedMatchBody = null;
+            _cachedInjectedMatchEtag = "";
+            _blockMatchLeave = true;
+
+            // RACE CONDITION FIX: Accept matchSession parameter from caller (MainWindow)
+            // to ensure we don't rely on _lastMatchSession timing. Prefer the stronger
+            // restore source so a post-crash solo-looking capture cannot replace a
+            // pre-crash squad capture.
+            if (matchSession is not null &&
+                (_lastMatchSession is null || IsBetterRestoreSource(matchSession, _lastMatchSession)))
             {
-                _playerXuid = _lastMatchSession.PlayerXuid;
+                _lastMatchSession = matchSession;
+                RejoinFixDiagnostics.Info("restore", $"Recovered saved match session from UI state: {matchSession.TemplateName}/{matchSession.SessionShort}");
+                Debug.WriteLine($"[RESTORE] Match session restored from parameter: {matchSession.TemplateName}/{matchSession.SessionShort}");
             }
 
-            _ghostSessionMode = true;
-            _ghostSession = _lastMatchSession;
-            _ghostSessionSyncSuccess = false;
-            _ghostSessionOriginalConnectionGuid = _ghostSession.ConnectionGuid ?? "";
-            _ghostSessionOriginalSubscriptionId = _ghostSession.SubscriptionId ?? "";
-            _ghostSessionGuidUpgraded = false;
-            ResetRestoreIdentityLatch();
+            // Enable aggressive ghost session mode
+            if (_lastMatchSession is not null)
+            {
+                if (string.IsNullOrWhiteSpace(_playerXuid) &&
+                    !string.IsNullOrWhiteSpace(_lastMatchSession.PlayerXuid))
+                {
+                    _playerXuid = _lastMatchSession.PlayerXuid;
+                }
 
-            // The match-session write must use the replacement GUID published by
-            // the restarted MCC process. Starting here races MCC startup and can
-            // write the stale pre-crash GUID instead.
-            ResetGhostSessionSync();
-            RejoinFixDiagnostics.Info(
-                "restore",
-                $"Crash restore armed for {_ghostSession.TemplateName}/{_ghostSession.SessionShort}; waiting for replacement connection GUID before MPSD sync.");
-        }
+                _ghostSessionMode = true;
+                _ghostSession = _lastMatchSession;
+                _ghostSessionSyncSuccess = false;
+                _ghostSessionOriginalConnectionGuid = _ghostSession.ConnectionGuid ?? "";
+                _ghostSessionOriginalSubscriptionId = _ghostSession.SubscriptionId ?? "";
+                _ghostSessionGuidUpgraded = false;
+                ResetRestoreIdentityLatch();
 
-        OnCrashRestorePendingChanged?.Invoke(this, true);
+                // The match-session write must use the replacement GUID published by
+                // the restarted MCC process. Starting here races MCC startup and can
+                // write the stale pre-crash GUID instead.
+                ResetGhostSessionSync();
+                RejoinFixDiagnostics.Info(
+                    "restore",
+                    $"Crash restore armed for {_ghostSession.TemplateName}/{_ghostSession.SessionShort}; waiting for replacement connection GUID before MPSD sync.");
+            }
+
+            OnCrashRestorePendingChanged?.Invoke(this, true);
     }
 
     public void ClearGhostSessionMode()
     {
-        CancelGhostSessionSync();
-        _ghostSessionMode = false;
-        _ghostSession = null;
-        _ghostSessionSyncSuccess = false;
-        _ghostSessionOriginalConnectionGuid = "";
-        _ghostSessionOriginalSubscriptionId = "";
-        _ghostSessionGuidUpgraded = false;
-        ResetRestoreIdentityLatch();
+        lock (_matchActivationLock)
+        {
+            CancelGhostSessionSync();
+            _ghostSessionMode = false;
+            _ghostSession = null;
+            _ghostSessionSyncSuccess = false;
+            _ghostSessionOriginalConnectionGuid = "";
+            _ghostSessionOriginalSubscriptionId = "";
+            _ghostSessionGuidUpgraded = false;
+            ResetRestoreIdentityLatch();
+        }
     }
 
     public bool IsGhostSessionActive() => _ghostSessionMode;
@@ -689,6 +797,7 @@ public class ProxyService : IDisposable
     private ProxyServer?           _server;
     private ExplicitProxyEndPoint? _endpoint;
     private volatile bool _stopRequested;
+    private long _proxyRunGeneration;
 
     // ── Domain filter ─────────────────────────────────────────────────────────
     //
@@ -704,6 +813,7 @@ public class ProxyService : IDisposable
         "sessiondirectory.xboxlive.com", // Xbox Live MPSD — session documents with skill data
         "smartmatch.xboxlive.com",       // Xbox Live SmartMatch queue ticket estimates
         "playfabapi.com",                // PlayFab matchmaking / telemetry
+        "xsts.auth.xboxlive.com",        // Temporary NotAfter visibility probe
     ];
 
     private static readonly string[] _xboxShellProcessNames =
@@ -765,11 +875,45 @@ public class ProxyService : IDisposable
     };
 
     // ── Certificate storage ───────────────────────────────────────────────────
-    private static string CertStorePath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "HaloMCCToolbox", "RejoinFix", "proxy-root.pfx");
+    private static string CertStorePath => RejoinFixPaths.ProxyRootCertificateFile;
 
     // ── Start / Stop ──────────────────────────────────────────────────────────
+    private void BeginProxyRun()
+    {
+        lock (_matchActivationLock)
+        {
+            _proxyRunGeneration++;
+            _stopRequested = false;
+            // Proxy OFF/ON is not a new MCC process. Keep its captured tuple,
+            // but recreate readiness so missing-member reads can use it again.
+            if (_pendingCrashRestore && _ghostSession is not null)
+            {
+                CancelLocalRestoreIdentityReadiness();
+                _localRestoreIdentityReady = new TaskCompletionSource<LocalRestoreIdentity?>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+                PublishLocalRestoreIdentity();
+            }
+        }
+    }
+
+    private void EndProxyRun()
+    {
+        lock (_matchActivationLock)
+        {
+            _proxyRunGeneration++;
+            _stopRequested = true;
+            InvalidatePendingMatchActivations();
+            CancelLocalRestoreIdentityReadiness();
+            CancelGhostSessionSync();
+        }
+    }
+
+    private bool IsCurrentProxyRun(long generation)
+    {
+        lock (_matchActivationLock)
+            return !_stopRequested && generation == _proxyRunGeneration;
+    }
+
     public async Task StartAsync()
     {
         if (IsRunning) return;
@@ -783,7 +927,7 @@ public class ProxyService : IDisposable
         if (staleRecovery is StaleProxyRecoveryResult.RestoredSavedSettings or StaleProxyRecoveryResult.DisabledLegacyProxy)
             RejoinFixDiagnostics.Warn("proxy", $"Recovered stale Windows proxy settings before startup ({staleRecovery}).");
 
-        _stopRequested = false;
+        BeginProxyRun();
         Directory.CreateDirectory(Path.GetDirectoryName(CertStorePath)!);
 
         ProxyServer? server = null;
@@ -818,7 +962,9 @@ public class ProxyService : IDisposable
             if (!listenerOnlyPrototype) TrySetWinHttpProxy();
 
             if (!_stopRequested)
+            {
                 RejoinFixDiagnostics.Info("proxy", $"Proxy started on 127.0.0.1:{Port}.");
+            }
         }
         catch
         {
@@ -885,7 +1031,7 @@ public class ProxyService : IDisposable
 
     private void CleanupFailedStart(ProxyServer? server, ExplicitProxyEndPoint? endpoint, bool restoreWinInetProxy)
     {
-        _stopRequested = true;
+        EndProxyRun();
 
         try
         {
@@ -922,7 +1068,7 @@ public class ProxyService : IDisposable
 
     public void Stop()
     {
-        _stopRequested = true;
+        EndProxyRun();
 
         // Always attempt restoration. Startup can be interrupted after Windows
         // was changed but before IsRunning was committed.
@@ -990,6 +1136,11 @@ public class ProxyService : IDisposable
     {
         var req = e.HttpClient.Request;
         if (!IsDomainWatched(req.RequestUri.Host)) return;
+        long proxyRunGeneration;
+        lock (_matchActivationLock) proxyRunGeneration = _proxyRunGeneration;
+        var localRestoreRequestStamp = CaptureLocalRestoreRequestStamp(req.Method, req.Url);
+        var matchActivationStamp = CaptureMatchActivationRequestStamp(req.Method, req.RequestUri);
+        var matchRosterReadStamp = CaptureMatchRosterReadStamp(req.Method, req.RequestUri);
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var h in req.Headers)
@@ -1010,8 +1161,14 @@ public class ProxyService : IDisposable
                 }
             }
             string body = TryDecompressGzip(rawBytes, contentEncoding);
-            ObserveSquadSessionDocument(req.Url, body, "request-put");
-            TryUpgradeGhostSessionConnectionIdentity(req.Url, body, headers);
+            lock (_matchActivationLock)
+            {
+                // A body read can outlive proxy OFF/ON. Ordinary MCC crash
+                // arms do not change this run stamp and remain admissible.
+                if (!IsCurrentProxyRun(proxyRunGeneration)) return;
+                ObserveSquadSessionDocument(req.Url, body, "request-put");
+                TryUpgradeGhostSessionConnectionIdentity(req.Url, body, headers);
+            }
         }
 
         // Ghost session interception: intercept MPSD requests during crash recovery
@@ -1024,6 +1181,7 @@ public class ProxyService : IDisposable
         }
 
         var requestUri = req.RequestUri;
+
         if (string.Equals(req.Method, "GET", StringComparison.OrdinalIgnoreCase) &&
             requestUri is not null &&
             requestUri.Host.Equals(BanProcessorHost, StringComparison.OrdinalIgnoreCase) &&
@@ -1034,15 +1192,22 @@ public class ProxyService : IDisposable
         }
 
         // ── Capture auth headers for background polling ────────────────────
+        bool isXstsProbe = req.RequestUri.Host.Equals("xsts.auth.xboxlive.com", StringComparison.OrdinalIgnoreCase);
         var entry = new ProxyCaptureEntry
         {
-            Method         = req.Method,
+            Method         = req.Method ?? "",
             Url            = req.Url,
             Host           = req.RequestUri.Host,
             Path           = req.RequestUri.PathAndQuery,
-            RequestHeaders = headers,
-            RequestBody    = "",
+            // XSTS requests can carry credentials and token material. Keep them
+            // out of the capture list while this temporary response probe is active.
+            RequestHeaders = isXstsProbe ? new Dictionary<string, string>() : headers,
+            RequestBody    = isXstsProbe ? "[redacted XSTS request]" : "",
         };
+        if (localRestoreRequestStamp is not null)
+            _localRestoreRequests.Add(entry, localRestoreRequestStamp);
+        if (matchRosterReadStamp is not null)
+            _matchRosterReads.Add(entry, matchRosterReadStamp);
 
         if (req.RequestUri.Host.EndsWith("xboxlive.com", StringComparison.OrdinalIgnoreCase))
         {
@@ -1075,6 +1240,7 @@ public class ProxyService : IDisposable
             }
 
         }
+
 
         if (_pendingCrashRestore &&
             req.Method == "POST" &&
@@ -1120,6 +1286,9 @@ public class ProxyService : IDisposable
 
         if (isLeaveRequest)
         {
+            if (TryRespondToProtectedReservationLeave(e, entry))
+                return;
+
             Debug.WriteLine($"[LEAVE] Detected leave request. _blockMatchLeave={_blockMatchLeave}");
             bool isSavedAuthoritativeMatchLeave =
                 _lastMatchSession is not null &&
@@ -1130,9 +1299,10 @@ public class ProxyService : IDisposable
 
             if (_blockMatchLeave && isSavedAuthoritativeMatchLeave)
             {
-                // Short-circuit: fake 200 to MCC, leave never reaches MPSD
-                Debug.WriteLine("[LEAVE] BLOCKING — returning fake 200");
-                e.Ok("{}");
+                // Keep the leave local. When MCC has just read this match,
+                // preserve that complete session document in the PUT response.
+                // An empty object is not a valid HTTP 200 MPSD session response.
+                RespondToBlockedMatchLeave(e, entry);
                 RejoinFixDiagnostics.Info(
                     "restore",
                     $"Blocked match-session leave for {_lastMatchSession!.SessionShort}; preserved authoritative roster membership during crash restore.");
@@ -1152,31 +1322,16 @@ public class ProxyService : IDisposable
             }
         }
 
+        // Stage the already-captured activation before awaiting the ETag refresh.
+        // A request is not a confirmed match until MPSD accepts it.
+        StageMatchSessionActivation(entry, matchActivationStamp);
+
         // ETag refresh: if MCC is PUTting a session document with a stale If-Match header,
         // silently do a fresh GET of the same URL, extract the current ETag, and swap it
         // in before the PUT reaches MPSD.  This converts a 412 Precondition Failed into a
         // 200, bypassing MCC's missing retry-on-412 logic at crash-rejoin time.
         if (IsSessionPutWithIfMatch(req))
             await RefreshETagAsync(e, req);
-
-        // Persist matchmaking session reference for crash-rejoin restoration.
-        // When the player PUTs to a CascadeMatchmaking session, that means they're
-        // joining a match — save the session ref + auth headers + connection GUID so we can POST a
-        // handle for it after a crash.
-        if (req.Method == "PUT" &&
-            req.RequestUri.AbsolutePath.Contains("/CascadeMatchmaking/sessions/", StringComparison.OrdinalIgnoreCase))
-        {
-            // Extract request body to get connection GUID
-            string matchSessionBody = "";
-            if (req.HasBody)
-            {
-                var rawBytes = await e.GetRequestBody();
-                e.SetRequestBody(rawBytes);  // restore exact bytes
-                headers.TryGetValue("content-encoding", out var ce);
-                matchSessionBody = TryDecompressGzip(rawBytes, ce);
-            }
-            PersistMatchSessionToDisk(req.Url, headers, matchSessionBody);
-        }
 
         // ── JIT crash restore — PASSIVE MODE ─────────────────────────────────
         // Phase A (JIT-Handle POST) and Phase B (JIT-PUT /members/me) are DISABLED.
@@ -2115,12 +2270,279 @@ public class ProxyService : IDisposable
         }
     }
 
+    private MatchActivationRequestStamp? CaptureMatchActivationRequestStamp(string? method, Uri uri)
+    {
+        var segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (!string.Equals(method, "PUT", StringComparison.OrdinalIgnoreCase) ||
+            !uri.Host.Equals("sessiondirectory.xboxlive.com", StringComparison.OrdinalIgnoreCase) ||
+            segments.Length != 6 ||
+            !segments[0].Equals("serviceconfigs", StringComparison.OrdinalIgnoreCase) ||
+            !segments[2].Equals("sessionTemplates", StringComparison.OrdinalIgnoreCase) ||
+            !segments[3].Equals("CascadeMatchmaking", StringComparison.OrdinalIgnoreCase) ||
+            !segments[4].Equals("sessions", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        lock (_matchActivationLock)
+        {
+            return _stopRequested
+                ? null
+                : new MatchActivationRequestStamp(_matchActivationGeneration, ++_matchActivationRequestSequence);
+        }
+    }
+
+    private static bool IsMatchActivationDocument(string body)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            return document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty("members", out var members) &&
+                members.ValueKind == JsonValueKind.Object &&
+                members.TryGetProperty("me", out var me) &&
+                me.ValueKind == JsonValueKind.Object &&
+                me.TryGetProperty("properties", out var properties) &&
+                properties.ValueKind == JsonValueKind.Object &&
+                properties.TryGetProperty("system", out var system) &&
+                system.ValueKind == JsonValueKind.Object &&
+                system.TryGetProperty("active", out var active) &&
+                active.ValueKind == JsonValueKind.True &&
+                system.TryGetProperty("connection", out var connection) &&
+                connection.ValueKind == JsonValueKind.String &&
+                !string.IsNullOrWhiteSpace(connection.GetString());
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private void StageMatchSessionActivation(ProxyCaptureEntry entry, MatchActivationRequestStamp? stamp)
+    {
+        if (stamp is null)
+            return;
+
+        lock (_matchActivationLock)
+        {
+            if (_stopRequested || stamp.Generation != _matchActivationGeneration)
+                return;
+
+            if (_pendingCrashRestore &&
+                (_lastMatchSession is null ||
+                 !IsDifferentMatchInSameService(entry.Url, _lastMatchSession) ||
+                 !IsMatchActivationDocument(entry.RequestBody)))
+            {
+                // Keep the existing same-match, pre-latch GUID upgrade guard.
+                // Only a real activation of a different match may be staged
+                // during restore; it still requires an upstream success below.
+                if (_lastMatchSession is not null)
+                    PersistMatchSessionToDisk(entry.Url, entry.RequestHeaders, entry.RequestBody);
+                return;
+            }
+
+            if (!IsMatchActivationDocument(entry.RequestBody))
+                return;
+
+            var activation = new PendingMatchActivation(
+                stamp,
+                entry.Url,
+                new Dictionary<string, string>(entry.RequestHeaders, StringComparer.OrdinalIgnoreCase),
+                entry.RequestBody,
+                new SavedHandleInfo
+                {
+                    SavedAt = DateTime.UtcNow,
+                    PlayerXuid = _playerXuid,
+                    ObservedSquadMemberCount = _lastSquadState?.MemberCount ?? 0,
+                    ObservedSquadSessionName = _lastSquadState?.SessionName ?? "",
+                });
+            _pendingMatchActivations.Add(entry, activation);
+
+            // Protect a service-observed reservation while activation is being
+            // retried. This is deliberately separate from the durable saved match:
+            // a 412 must not select a restore target or delete the reserved seat.
+            if (stamp.Sequence <= _lastConfirmedMatchActivationSequence ||
+                (_protectedMatchReservation is { } newer && newer.Activation.Stamp.Sequence > stamp.Sequence))
+                return;
+            _protectedMatchReservation = null;
+            var roster = _latestActivationRoster;
+            if (roster is not null && roster.Generation == stamp.Generation &&
+                string.Equals(roster.PlayerXuid, _playerXuid, StringComparison.Ordinal) &&
+                DateTime.UtcNow - roster.ObservedAt <= TimeSpan.FromSeconds(30) &&
+                IsExactRestoreMatchUrl(entry.Url, roster.Scid, roster.TemplateName, roster.SessionName))
+                _protectedMatchReservation = new ProtectedMatchReservation(
+                    activation, roster, DateTime.UtcNow.AddSeconds(30));
+        }
+    }
+
+    private void ConfirmMatchSessionActivation(ProxyCaptureEntry entry, int upstreamStatusCode)
+    {
+        lock (_matchActivationLock)
+        {
+            if (!_pendingMatchActivations.TryGetValue(entry, out var activation))
+                return;
+            _pendingMatchActivations.Remove(entry);
+
+            if (_stopRequested ||
+                activation.Stamp.Generation != _matchActivationGeneration ||
+                activation.Stamp.Sequence <= _lastConfirmedMatchActivationSequence)
+            {
+                return;
+            }
+
+            bool confirmedMatchTransition = _pendingCrashRestore &&
+                _lastMatchSession is not null &&
+                IsDifferentMatchInSameService(activation.Url, _lastMatchSession);
+            if (_pendingCrashRestore && !confirmedMatchTransition)
+                return;
+            if (confirmedMatchTransition &&
+                (string.IsNullOrWhiteSpace(activation.RequestContext.PlayerXuid) ||
+                 !string.Equals(activation.RequestContext.PlayerXuid, _playerXuid, StringComparison.Ordinal)))
+                return;
+
+            if (upstreamStatusCode < 200 || upstreamStatusCode >= 300)
+            {
+                if (upstreamStatusCode != 412 &&
+                    _protectedMatchReservation?.Activation.Stamp.Sequence == activation.Stamp.Sequence)
+                    _protectedMatchReservation = null;
+                RejoinFixDiagnostics.Warn("capture",
+                    $"Match activation was not confirmed (HTTP {upstreamStatusCode}); kept the previously confirmed match.");
+                return;
+            }
+
+            _lastConfirmedMatchActivationSequence = activation.Stamp.Sequence;
+            if (_protectedMatchReservation is { } protection &&
+                protection.Activation.Stamp.Sequence <= activation.Stamp.Sequence)
+                _protectedMatchReservation = null;
+            PersistMatchSessionToDisk(
+                activation.Url, activation.RequestHeaders, activation.RequestBody, activation.RequestContext,
+                confirmedMatchTransition);
+        }
+    }
+
+    private static bool IsDifferentMatchInSameService(string url, SavedHandleInfo currentMatch)
+    {
+        string sessionName = TryGetSessionNameFromUrl(url);
+        return !string.IsNullOrWhiteSpace(sessionName) &&
+            !string.Equals(sessionName, currentMatch.SessionName, StringComparison.OrdinalIgnoreCase) &&
+            IsExactRestoreMatchUrl(url, currentMatch.Scid, currentMatch.TemplateName, sessionName);
+    }
+
+    private MatchRosterReadStamp? CaptureMatchRosterReadStamp(string? method, Uri uri)
+    {
+        var segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (!string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) || segments.Length != 6 ||
+            !IsExactRestoreMatchUrl(uri.AbsoluteUri, segments[1], "CascadeMatchmaking", segments[5]))
+            return null;
+        lock (_matchActivationLock)
+            return _stopRequested || string.IsNullOrWhiteSpace(_playerXuid)
+                ? null : new MatchRosterReadStamp(_matchActivationGeneration, _playerXuid);
+    }
+
+    private void CaptureMatchActivationRoster(ProxyCaptureEntry entry, int statusCode)
+    {
+        if (statusCode != 200 || !_matchRosterReads.TryGetValue(entry, out var stamp) ||
+            string.IsNullOrWhiteSpace(entry.ResponseBody))
+            return;
+        try
+        {
+            using var document = JsonDocument.Parse(entry.ResponseBody);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("constants", out var constants) || constants.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("members", out var members) || members.ValueKind != JsonValueKind.Object)
+                return;
+            var segments = new Uri(entry.Url).AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            lock (_matchActivationLock)
+            {
+                if (_stopRequested || stamp.Generation != _matchActivationGeneration ||
+                    !string.Equals(stamp.PlayerXuid, _playerXuid, StringComparison.Ordinal))
+                    return;
+                // The saved match's restore GET may contain fallback members.
+                // Only service reads outside that recovery path can establish
+                // a reservation for a new activation.
+                if (_pendingCrashRestore && _lastMatchSession is not null &&
+                    IsExactRestoreMatchUrl(entry.Url, _lastMatchSession.Scid,
+                        _lastMatchSession.TemplateName, _lastMatchSession.SessionName))
+                    return;
+                if (!MatchRosterContainsPlayer(entry.ResponseBody, stamp.PlayerXuid))
+                {
+                    if (_protectedMatchReservation is { } protection &&
+                        IsExactRestoreMatchUrl(entry.Url, protection.Roster.Scid,
+                            protection.Roster.TemplateName, protection.Roster.SessionName))
+                        _protectedMatchReservation = null;
+                    _latestActivationRoster = null;
+                    return;
+                }
+                entry.ResponseHeaders.TryGetValue("ETag", out var etag);
+                var roster = new MatchActivationRoster(stamp.Generation, stamp.PlayerXuid,
+                    segments[1], segments[3], segments[5], entry.ResponseBody, etag ?? "", DateTime.UtcNow);
+                _latestActivationRoster = roster;
+                if (_protectedMatchReservation is { } current &&
+                    IsExactRestoreMatchUrl(current.Activation.Url, roster.Scid, roster.TemplateName, roster.SessionName))
+                    _protectedMatchReservation = current with { Roster = roster };
+            }
+        }
+        catch (JsonException) { }
+    }
+
+    private bool TryRespondToProtectedReservationLeave(SessionEventArgs session, ProxyCaptureEntry entry)
+    {
+        lock (_matchActivationLock)
+        {
+            var protection = _protectedMatchReservation;
+            if (protection is null)
+                return false;
+            var roster = protection.Roster;
+            if (_stopRequested || protection.ExpiresAt <= DateTime.UtcNow ||
+                roster.Generation != _matchActivationGeneration ||
+                !string.Equals(roster.PlayerXuid, _playerXuid, StringComparison.Ordinal))
+            {
+                _protectedMatchReservation = null;
+                return false;
+            }
+            if (!IsExactRestoreMatchUrl(entry.Url, roster.Scid, roster.TemplateName, roster.SessionName))
+                return false;
+
+            session.Ok(roster.Body);
+            var headers = session.HttpClient.Response.Headers;
+            headers.RemoveHeader("Content-Type");
+            headers.AddHeader("Content-Type", "application/json");
+            if (!string.IsNullOrEmpty(roster.ETag))
+                headers.AddHeader("ETag", roster.ETag);
+            entry.StatusCode = 200;
+            entry.ResponseBody = roster.Body;
+            entry.ResponseHeaders = new Dictionary<string, string>
+            {
+                ["Content-Type"] = "application/json", ["ETag"] = roster.ETag,
+            };
+            return true;
+        }
+    }
+
+    private void InvalidatePendingMatchActivations()
+    {
+        lock (_matchActivationLock)
+        {
+            _matchActivationGeneration++;
+            _lastConfirmedMatchActivationSequence = 0;
+            _pendingMatchActivations.Clear();
+            _matchRosterReads.Clear();
+            _latestActivationRoster = null;
+            _protectedMatchReservation = null;
+        }
+    }
+
     /// <summary>
-    /// Parses a CascadeMatchmaking session URL and writes the session reference + auth
-    /// headers + connection GUID to %LocalAppData%\HaloMCCToolbox\RejoinFix\last-match-session.json.
-    /// Called when MCC PUTs to a matchmaking session (joining a match).  Best-effort; never throws.
+    /// Saves a service-confirmed activation, or preserves the existing guarded
+    /// same-match identity update during restore. Best-effort; never throws.
     /// </summary>
-    private void PersistMatchSessionToDisk(string url, Dictionary<string, string> requestHeaders, string requestBody = "")
+    private void PersistMatchSessionToDisk(
+        string url,
+        Dictionary<string, string> requestHeaders,
+        string requestBody = "",
+        SavedHandleInfo? requestContext = null,
+        bool confirmedMatchTransition = false)
     {
         try
         {
@@ -2175,13 +2597,18 @@ public class ProxyService : IDisposable
                 Scid           = scid,
                 TemplateName   = templateName,
                 SessionName    = sessionName,
-                SavedAt        = DateTime.UtcNow,
+                SavedAt        = requestContext?.SavedAt ?? DateTime.UtcNow,
                 ConnectionGuid = connectionGuid,
-                PlayerXuid     = _playerXuid,
+                PlayerXuid     = requestContext?.PlayerXuid ?? _playerXuid,
                 RequestHeaders = new Dictionary<string, string>(requestHeaders, StringComparer.OrdinalIgnoreCase),
             };
 
-            if (_lastSquadState is not null)
+            if (requestContext is not null)
+            {
+                info.ObservedSquadMemberCount = requestContext.ObservedSquadMemberCount;
+                info.ObservedSquadSessionName = requestContext.ObservedSquadSessionName;
+            }
+            else if (_lastSquadState is not null)
             {
                 info.ObservedSquadMemberCount = _lastSquadState.MemberCount;
                 info.ObservedSquadSessionName = _lastSquadState.SessionName;
@@ -2220,9 +2647,15 @@ public class ProxyService : IDisposable
             }
 
             if (_pendingCrashRestore &&
-                _lastMatchSession is not null)
+                _lastMatchSession is not null && !confirmedMatchTransition)
             {
-                if (!string.IsNullOrWhiteSpace(info.ConnectionGuid) &&
+                // A complete post-restart squad write owns the live identity.
+                // Earlier match captures may only upgrade the same saved match.
+                if (!_restoreIdentityLatched &&
+                    string.Equals(_lastMatchSession.Scid, info.Scid, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(_lastMatchSession.TemplateName, info.TemplateName, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(_lastMatchSession.SessionName, info.SessionName, StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(info.ConnectionGuid) &&
                     !string.Equals(_lastMatchSession.ConnectionGuid, info.ConnectionGuid, StringComparison.OrdinalIgnoreCase))
                 {
                     _lastMatchSession.ConnectionGuid = info.ConnectionGuid;
@@ -2240,7 +2673,7 @@ public class ProxyService : IDisposable
                     Url          = url,
                     Host         = "sessiondirectory.xboxlive.com",
                     Path         = new Uri(url).AbsolutePath,
-                    RequestBody  = "Crash restore is armed; preserved saved match context and only accepted replacement GUID",
+                    RequestBody  = "Crash restore is armed; preserved saved match context (GUID upgrades require the same match and no latched squad identity)",
                     StatusCode   = 0,
                     ResponseBody = $"Preserved {_lastMatchSession.TemplateName}/{_lastMatchSession.SessionShort}",
                 });
@@ -2254,8 +2687,24 @@ public class ProxyService : IDisposable
                 JsonSerializer.Serialize(info, new JsonSerializerOptions { WriteIndented = true }));
             RejoinFixDiagnostics.Info("capture", $"Saved match session {info.TemplateName}/{info.SessionShort} (guid={info.ConnectionGuid}).");
 
+            if (confirmedMatchTransition)
+            {
+                // The next match is now service-confirmed and persisted. Retire
+                // only the old restore generation, without a CLEAR event that
+                // could re-enable the firewall while entering the new game.
+                _pendingCrashRestore = false;
+                _pendingCrashRestoreStartedAt = DateTime.MinValue;
+                _pendingCrashRestoreBoundaryAt = DateTime.MinValue;
+                _jitHandleDone = false;
+                _jitPutDone = false;
+                _cachedInjectedMatchBody = null;
+                _cachedInjectedMatchEtag = "";
+                ClearGhostSessionMode();
+                _gameServerRedirectionActive = false;
+            }
+
             _lastMatchSession = info;
-            // Arm protection as soon as the authoritative match is captured.
+            // Arm protection as soon as the authoritative activation is confirmed.
             // Waiting for Process.Exited is too late for a clean MCC shutdown:
             // MCC can send its match leave before the watcher observes the exit.
             _blockMatchLeave = true;
@@ -2562,15 +3011,20 @@ public class ProxyService : IDisposable
     /// <summary>Clears the in-memory match session (called when user clicks CLEAR).</summary>
     public void ClearSavedMatchSession()
     {
-        _lastMatchSession = null;
-        _pendingCrashRestore = false;
-        _pendingCrashRestoreStartedAt = DateTime.MinValue;  // Reset timeout clock
-        _jitHandleDone = false;
-        _jitPutDone = false;
-        _blockMatchLeave = false;
-        _cachedInjectedMatchBody = null;
-        _cachedInjectedMatchEtag = "";
-        ClearGhostSessionMode();  // Also clear ghost mode when clearing saved session
+        lock (_matchActivationLock)
+        {
+            InvalidatePendingMatchActivations();
+            _lastMatchSession = null;
+            _pendingCrashRestore = false;
+            _pendingCrashRestoreStartedAt = DateTime.MinValue;  // Reset timeout clock
+            _pendingCrashRestoreBoundaryAt = DateTime.MinValue;
+            _jitHandleDone = false;
+            _jitPutDone = false;
+            _blockMatchLeave = false;
+            _cachedInjectedMatchBody = null;
+            _cachedInjectedMatchEtag = "";
+            ClearGhostSessionMode();  // Cancels any missing-member response wait.
+        }
         RejoinFixDiagnostics.Info("capture", "Cleared saved match-session state.");
         OnCrashRestorePendingChanged?.Invoke(this, false);
     }
@@ -2743,6 +3197,16 @@ public class ProxyService : IDisposable
     // Within GETs: skip changeNumber= long-polls (held open for minutes by the server).
     private async Task OnBeforeResponseAsync(object sender, SessionEventArgs e)
     {
+        await OnBeforeResponseCoreAsync(sender, e);
+        if (e.UserData is ProxyCaptureEntry completedEntry)
+        {
+            CaptureMatchActivationRoster(completedEntry, e.HttpClient.Response.StatusCode);
+            CaptureBlockedLeaveMatchSnapshot(completedEntry, e.HttpClient.Response.StatusCode);
+        }
+    }
+
+    private async Task OnBeforeResponseCoreAsync(object sender, SessionEventArgs e)
+    {
         // Check if crash restore timeout has expired
         CheckAndClearPendingCrashRestoreTimeout();
 
@@ -2750,6 +3214,7 @@ public class ProxyService : IDisposable
 
         var resp = e.HttpClient.Response;
         entry.StatusCode = resp.StatusCode;
+        ConfirmMatchSessionActivation(entry, resp.StatusCode);
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var h in resp.Headers)
@@ -2790,6 +3255,22 @@ public class ProxyService : IDisposable
             ObserveSmartMatchResponse(entry, smartMatchBody);
         }
 
+        // Temporary diagnostic: inspect the XSTS issuance response only, then
+        // replace its sensitive body with a token-free summary before displaying
+        // or retaining the capture entry. Restore the original bytes to MCC.
+        bool xstsResponseRead = false;
+        if (entry.Host.Equals("xsts.auth.xboxlive.com", StringComparison.OrdinalIgnoreCase) &&
+            entry.Path.StartsWith("/xsts/authorize", StringComparison.OrdinalIgnoreCase) &&
+            resp.HasBody)
+        {
+            string xstsBody = await e.GetResponseBodyAsString();
+            string summary = ObserveXstsAuthorizationResponse(xstsBody);
+            entry.ResponseBody = summary;
+            RejoinFixDiagnostics.Info("xsts-probe", $"HTTP {resp.StatusCode}; {summary}");
+            e.SetResponseBodyString(xstsBody);
+            xstsResponseRead = true;
+        }
+
         // ── Session discovery injection (PASSIVE MODE) ─────────────────────
         // When MCC restarts after a crash it queries GET /sessions?xuid=... .
         //
@@ -2813,7 +3294,6 @@ public class ProxyService : IDisposable
         {
             var body = await e.GetResponseBodyAsString();
             var match = _lastMatchSession;
-
 
             // Always extract XUID from the query string (needed by INJECT[Member] downstream)
             int xuidIdx = entry.Url.IndexOf("xuid=", StringComparison.OrdinalIgnoreCase);
@@ -2860,58 +3340,25 @@ public class ProxyService : IDisposable
                 // This fixes the case where player is removed during crash window but match is still active.
                 Debug.WriteLine($"[CRASH-RESTORE] Player removed from match during crash window — injecting back into discovery");
 
-                // Find and parse the match session from discovery results
                 try
                 {
-                    using var doc = JsonDocument.Parse(body);
-                    var root = doc.RootElement;
-
-                    if (root.TryGetProperty("results", out var results) && results.ValueKind == JsonValueKind.Array)
+                    if (TryRepairDiscoveryPlayer(body, match.SessionName, _playerXuid, out var repairedBody))
                     {
-                        // Find our match session in results
-                        foreach (var result in results.EnumerateArray())
+                        e.SetResponseBodyString(repairedBody);
+                        entry.ResponseBody = repairedBody;
+                        injected = true;
+
+                        OnRequestCaptured?.Invoke(this, new ProxyCaptureEntry
                         {
-                            if (result.TryGetProperty("sessionRef", out var sessionRef) &&
-                                sessionRef.TryGetProperty("name", out var nameEl) &&
-                                nameEl.GetString() == match.SessionName)
-                            {
-                                // Found our match - inject xuid by finding the session name and prepending xuid before the object
-                                var sessionNameQuoted = "\"name\":\"" + match.SessionName + "\"";
-                                var xuidField = "\"xuid\":\"" + _playerXuid + "\",";
-
-                                // Find the result object containing this session name and inject xuid after the opening brace
-                                int idx = body.IndexOf(sessionNameQuoted);
-                                if (idx > 0)
-                                {
-                                    // Find the opening brace of this result object (search backwards from sessionName)
-                                    int braceIdx = body.LastIndexOf('{', idx);
-                                    if (braceIdx > 0 && !body[braceIdx..idx].Contains("\"xuid\""))
-                                    {
-                                        // Insert xuid right after the opening brace
-                                        var injectedBody = body.Insert(braceIdx + 1, xuidField);
-                                        e.SetResponseBodyString(injectedBody);
-                                        entry.ResponseBody = injectedBody;
-                                        injected = true;
-                                    }
-                                }
-                                else
-                                {
-                                    injected = true;  // Mark as attempted even if not found
-                                }
-
-                                OnRequestCaptured?.Invoke(this, new ProxyCaptureEntry
-                                {
-                                    Method       = "INJECT[Discovery]",
-                                    Url          = entry.Url,
-                                    Host         = entry.Host,
-                                    Path         = entry.Path,
-                                    RequestBody  = "Player removed from match during crash — re-injecting into discovery results",
-                                    StatusCode   = 200,
-                                    ResponseBody = entry.ResponseBody.Length > 500 ? entry.ResponseBody[..500] + "…" : entry.ResponseBody,
-                                });
-                                return;
-                            }
-                        }
+                            Method       = "INJECT[Discovery]",
+                            Url          = entry.Url,
+                            Host         = entry.Host,
+                            Path         = entry.Path,
+                            RequestBody  = "Player removed from match during crash — re-injected into discovery results",
+                            StatusCode   = 200,
+                            ResponseBody = repairedBody.Length > 500 ? repairedBody[..500] + "…" : repairedBody,
+                        });
+                        return;
                     }
                 }
                 catch (Exception ex)
@@ -2977,9 +3424,10 @@ public class ProxyService : IDisposable
         // via PUT /members/me (403).  Instead, when MCC GETs the match session, we modify
         // the response to include our player in the members list so MCC sees itself as a
         // member and can properly connect to the game server.
-        // Hold the real match GET until the latched identity has been written to
-        // MPSD and verified. The response remains a service-authoritative body.
+        // Retained players always receive the live body immediately. Only a
+        // confirmed missing member may briefly await MCC's fresh local identity.
         bool authoritativeMatchBodyRead = false;
+        LocalRestoreIdentity? fallbackIdentity = null;
         if (!injected && _lastMatchSession is not null &&
             !string.IsNullOrEmpty(_playerXuid) &&
             entry.Method == "GET" &&
@@ -2989,6 +3437,7 @@ public class ProxyService : IDisposable
             resp.StatusCode == 200 &&
             resp.HasBody)
         {
+            _localRestoreRequests.TryGetValue(entry, out var restoreRequestStamp);
             string body = await e.GetResponseBodyAsString();
             // Match GETs remain passive during restore.  The known-working
             // implementation lets MCC consume the real service body while the
@@ -3012,19 +3461,15 @@ public class ProxyService : IDisposable
                     "restore",
                     $"Live MPSD roster for {_lastMatchSession.SessionShort} no longer contains xuid={_playerXuid}; entering documented fallback member recovery.");
 
-                if (GetObservedSquadMemberCountForRestore() <= 0)
-                {
-                    RejoinFixDiagnostics.Warn(
-                        "restore",
-                        "Fallback member recovery refused because the complete first post-restart squad identity has not supplied an observed member count; refusing to guess solo.");
-                }
+                if (restoreRequestStamp is not null)
+                    fallbackIdentity = await WaitForLocalRestoreIdentityAsync(entry.Url, body, restoreRequestStamp.Generation);
             }
         }
 
         bool memberInjected = false;
         if (EnableSyntheticMatchRecovery && _pendingCrashRestore &&
             !authoritativeMatchBodyRead && !injected && _lastMatchSession is not null &&
-            GetObservedSquadMemberCountForRestore() > 0 &&
+            fallbackIdentity is not null &&
             !string.IsNullOrEmpty(_playerXuid) &&
             entry.Method == "GET" &&
             entry.Host.EndsWith("sessiondirectory.xboxlive.com", StringComparison.OrdinalIgnoreCase) &&
@@ -3041,142 +3486,60 @@ public class ProxyService : IDisposable
             // Only recover when the real service body truly lacks our roster
             // member.  Do not use a substring test: the XUID must be the
             // member's authoritative constants.system.xuid.
-            if (!MatchRosterContainsPlayer(body, _playerXuid))
+            lock (_matchActivationLock)
             {
-                try
+                if (IsCurrentLocalRestoreIdentity(fallbackIdentity, entry.Url) &&
+                    !MatchRosterContainsPlayer(body, fallbackIdentity.PlayerXuid))
                 {
-                    var doc = System.Text.Json.JsonDocument.Parse(body);
-                    var root = doc.RootElement;
-
-                    // ── Parse membersInfo ────────────────────────────────────
-                    int nextIdx = 0;   // next available member index (our new slot)
-                    int count = 0;
-                    int accepted = 0;
-                    int active = 0;
-                    if (root.TryGetProperty("membersInfo", out var mi))
+                    try
                     {
-                        if (mi.TryGetProperty("next", out var n)) nextIdx = n.GetInt32();
-                        if (mi.TryGetProperty("count", out var c)) count = c.GetInt32();
-                        if (mi.TryGetProperty("accepted", out var a)) accepted = a.GetInt32();
-                        if (mi.TryGetProperty("active", out var ac)) active = ac.GetInt32();
+                        string connGuid = fallbackIdentity.ConnectionGuid;
+                        string subscriptionId = fallbackIdentity.SubscriptionId;
+                        IReadOnlyList<string> changeTypes = fallbackIdentity.ChangeTypes;
+                        int restoreMemberCount = fallbackIdentity.MemberCount;
+                        if (TryReconstructMatchMember(
+                            body, fallbackIdentity.PlayerXuid, connGuid, subscriptionId, changeTypes,
+                            restoreMemberCount, fallbackIdentity.Gamertag, fallbackIdentity.SavedAt,
+                            out var modified, out var memberJson, out var nextIdx))
+                        {
+                            e.SetResponseBodyString(modified);
+                            entry.ResponseBody = modified;
+                            memberInjected = true;
+
+                            // Cache the injected body + ETag for faking subsequent PUT responses.
+                            // When MCC PUTs to this session, MPSD returns 403 (not a real member).
+                            // We intercept that 403 and return this cached body as a fake 200.
+                            _cachedInjectedMatchBody = modified;
+                            string respEtag = "";
+                            if (entry.ResponseHeaders.TryGetValue("ETag", out var et))
+                                respEtag = et;
+                            _cachedInjectedMatchEtag = respEtag;
+
+                            RejoinFixDiagnostics.Info(
+                                "restore",
+                                $"Injected missing match member using live rejoin identity xuid={_playerXuid} guid={connGuid} subscription={ShortIdentityValue(subscriptionId)} membercount={FormatRestoreMemberCount(restoreMemberCount)} into {_lastMatchSession.SessionShort}.");
+
+                            OnRequestCaptured?.Invoke(this, new ProxyCaptureEntry
+                            {
+                                Method       = "INJECT[Member]",
+                                Url          = entry.Url,
+                                Host         = entry.Host,
+                                Path         = entry.Path,
+                                RequestBody  = $"Added xuid={_playerXuid} as member {nextIdx} (conn={connGuid[..8]}…) gt={_playerGamertag}",
+                                StatusCode   = 200,
+                                ResponseBody = memberJson.Length > 400 ? memberJson[..400] : memberJson,
+                            });
+                        }
                     }
-                    if (nextIdx == 0) nextIdx = count + 1;
-
-                    int newNext = nextIdx + 1; // new membersInfo.next after insertion
-
-                    // ── Build member entry matching REAL MPSD format ─────────
-                    // Real members have: next, joinTime, constants, properties,
-                    // gamertag (root-level read-only), activeTitleId (root-level read-only).
-                    // The linked-list "next" field on our member points to newNext (end sentinel).
-                    // The PREVIOUS last member's "next" already == nextIdx, so it
-                    // naturally chains into our new member without modification.
-                    string connGuid = GetCurrentGhostConnectionGuid();
-                    string subscriptionId = _ghostSession?.SubscriptionId ?? _lastMatchSession.SubscriptionId ?? "";
-                    IReadOnlyList<string> changeTypes = _ghostSession?.ChangeTypes is { Count: > 0 }
-                        ? _ghostSession.ChangeTypes
-                        : (_lastMatchSession.ChangeTypes is { Count: > 0 }
-                            ? _lastMatchSession.ChangeTypes
-                            : new List<string> { "everything" });
-                    int restoreMemberCount = GetObservedSquadMemberCountForRestore();
-                    // Keep the fallback member minimal, matching the known-good
-                    // implementation.  Copying a stale pre-crash matchmaking
-                    // ticket/team record mixes generations and causes MCC to
-                    // reject the rejoin.  Only live identity fields belong here.
-                    string subscriptionJson = !string.IsNullOrWhiteSpace(subscriptionId)
-                        ? ",\"subscription\":{\"id\":" +
-                          System.Text.Json.JsonSerializer.Serialize(subscriptionId) +
-                          ",\"changeTypes\":" +
-                          System.Text.Json.JsonSerializer.Serialize(changeTypes) + "}"
-                        : "";
-                    string partyCustomJson = restoreMemberCount > 1
-                        ? ",\"custom\":{\"membercount\":" + restoreMemberCount + "}"
-                        : "";
-                    string memberJson =
-                        "\"" + nextIdx + "\":{" +
-                        "\"next\":" + newNext + "," +
-                        "\"joinTime\":\"" + _lastMatchSession.SavedAt.ToString("O") + "\"," +
-                        "\"constants\":{\"system\":{\"xuid\":\"" + _playerXuid + "\",\"index\":" + nextIdx + "}}," +
-                        "\"properties\":{\"system\":{" +
-                        "\"active\":true," +
-                        "\"connection\":\"" + connGuid + "\"" +
-                        subscriptionJson +
-                        "}" + partyCustomJson + "}" +
-                        ",\"gamertag\":\"" + _playerGamertag + "\"," +
-                        "\"activeTitleId\":\"1144039928\"}";
-
-                    // ── Splice into the members object ──────────────────────
-                    int membersIdx = body.IndexOf("\"members\":{", StringComparison.Ordinal);
-                    if (membersIdx >= 0)
+                    catch (Exception ex)
                     {
-                        // Find the matching closing brace for the members object
-                        int braceStart = body.IndexOf('{', membersIdx + 10);
-                        int depth = 1;
-                        int pos = braceStart + 1;
-                        while (pos < body.Length && depth > 0)
-                        {
-                            if (body[pos] == '{') depth++;
-                            else if (body[pos] == '}') depth--;
-                            if (depth > 0) pos++;
-                        }
-                        // pos = closing } of the members object.  Insert before it.
-                        string modified = body[..pos] + "," + memberJson + body[pos..];
-
-                        // ── Update membersInfo ONLY (surgical, not global regex) ──
-                        // The old code used global regex which also changed member
-                        // "next" fields, breaking the linked-list traversal.
-                        // Now we isolate the membersInfo {...} block and only
-                        // replace values within it.
-                        int miStart = modified.IndexOf("\"membersInfo\":", StringComparison.Ordinal);
-                        if (miStart >= 0)
-                        {
-                            int miBrace = modified.IndexOf('{', miStart);
-                            int miEnd = modified.IndexOf('}', miBrace) + 1; // membersInfo is flat
-                            string miSection = modified[miStart..miEnd];
-                            string updatedMi = miSection
-                                .Replace("\"next\":" + nextIdx,     "\"next\":" + newNext)
-                                .Replace("\"count\":" + count,       "\"count\":" + (count + 1))
-                                .Replace("\"accepted\":" + accepted, "\"accepted\":" + (accepted + 1))
-                                .Replace("\"active\":" + active,     "\"active\":" + (active + 1));
-                            modified = modified[..miStart] + updatedMi + modified[miEnd..];
-                        }
-
-                        e.SetResponseBodyString(modified);
-                        entry.ResponseBody = modified;
-                        memberInjected = true;
-
-                        // Cache the injected body + ETag for faking subsequent PUT responses.
-                        // When MCC PUTs to this session, MPSD returns 403 (not a real member).
-                        // We intercept that 403 and return this cached body as a fake 200.
-                        _cachedInjectedMatchBody = modified;
-                        string respEtag = "";
-                        if (entry.ResponseHeaders.TryGetValue("ETag", out var et))
-                            respEtag = et;
-                        _cachedInjectedMatchEtag = respEtag;
-
-                        RejoinFixDiagnostics.Info(
-                            "restore",
-                            $"Injected missing match member using live rejoin identity xuid={_playerXuid} guid={connGuid} subscription={ShortIdentityValue(subscriptionId)} membercount={FormatRestoreMemberCount(restoreMemberCount)} into {_lastMatchSession.SessionShort}.");
-
                         OnRequestCaptured?.Invoke(this, new ProxyCaptureEntry
                         {
-                            Method       = "INJECT[Member]",
-                            Url          = entry.Url,
-                            Host         = entry.Host,
-                            Path         = entry.Path,
-                            RequestBody  = $"Added xuid={_playerXuid} as member {nextIdx} (conn={connGuid[..8]}…) gt={_playerGamertag}",
-                            StatusCode   = 200,
-                            ResponseBody = memberJson.Length > 400 ? memberJson[..400] : memberJson,
+                            Method = "INJECT[Member]", Url = entry.Url, Host = "diag",
+                            Path = "", StatusCode = 0, ResponseBody = "Parse error: " + ex.Message,
                         });
+                        // Fall through — don't modify the response on error
                     }
-                }
-                catch (Exception ex)
-                {
-                    OnRequestCaptured?.Invoke(this, new ProxyCaptureEntry
-                    {
-                        Method = "INJECT[Member]", Url = entry.Url, Host = "diag",
-                        Path = "", StatusCode = 0, ResponseBody = "Parse error: " + ex.Message,
-                    });
-                    // Fall through — don't modify the response on error
                 }
             }
 
@@ -3353,10 +3716,10 @@ public class ProxyService : IDisposable
                 entry.ResponseBody = squadBody;
         }
 
-        if (!smartMatchBodyRead && !injected && !memberInjected && !authoritativeMatchBodyRead && isJson && resp.HasBody && (entry.Method == "GET" || entry.Method == "POST") && ShouldReadBody(entry.Url))
+        if (!smartMatchBodyRead && !xstsResponseRead && !injected && !memberInjected && !authoritativeMatchBodyRead && isJson && resp.HasBody && (entry.Method == "GET" || entry.Method == "POST") && ShouldReadBody(entry.Url))
         {
             var body = await e.GetResponseBodyAsString();
-            ObserveNetworkRegionLatencies(body, "response-body");
+            ObserveNetworkRegionLatencies(body, entry.Url);
             PersistMatchmakingSessionDocument(entry.Url, body);
             entry.ResponseBody = body;
             // Must re-set or the connection will fail (body stream is consumed)
@@ -3456,6 +3819,93 @@ public class ProxyService : IDisposable
         return false;
     }
 
+    private string ObserveXstsAuthorizationResponse(string body)
+    {
+        bool tokenPresent = false;
+        string? tokenFingerprint = null;
+        DateTimeOffset? notAfterUtc = null;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            JsonElement root = doc.RootElement;
+            tokenPresent = root.TryGetProperty("Token", out JsonElement token) &&
+                           token.ValueKind == JsonValueKind.String &&
+                           !string.IsNullOrWhiteSpace(token.GetString());
+            if (tokenPresent && TryGetXstsTokenFingerprint(token.GetString()!, out string parsedFingerprint))
+                tokenFingerprint = parsedFingerprint;
+            if (root.TryGetProperty("NotAfter", out JsonElement expiry) &&
+                expiry.ValueKind == JsonValueKind.String &&
+                DateTimeOffset.TryParse(
+                    expiry.GetString(),
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                    out DateTimeOffset parsedNotAfter))
+            {
+                notAfterUtc = parsedNotAfter.ToUniversalTime();
+            }
+        }
+        catch
+        {
+            return "XSTS response observed but was not parseable JSON; response content redacted.";
+        }
+
+        PopulationAuthorizationSnapshot? updatedSnapshot = null;
+        if (tokenFingerprint is not null && notAfterUtc is not null)
+        {
+            lock (_smartMatchAuthLock)
+            {
+                _xstsNotAfterByTokenFingerprint[tokenFingerprint] = notAfterUtc.Value;
+                if (_smartMatchRequestHeaders.TryGetValue("Authorization", out string? authorization) &&
+                    TryGetXstsTokenFingerprint(authorization, out string currentFingerprint) &&
+                    string.Equals(currentFingerprint, tokenFingerprint, StringComparison.Ordinal))
+                {
+                    _smartMatchNotAfterUtc = notAfterUtc;
+                    if (!string.IsNullOrWhiteSpace(_smartMatchServiceConfigId))
+                    {
+                        PersistSmartMatchAuthorization(
+                            authorization,
+                            _smartMatchRequestHeaders,
+                            _smartMatchServiceConfigId,
+                            _smartMatchAuthCapturedAtUtc,
+                            _smartMatchAuthSourceHost,
+                            notAfterUtc);
+                        updatedSnapshot = new PopulationAuthorizationSnapshot(
+                            authorization,
+                            _smartMatchServiceConfigId,
+                            _smartMatchAuthCapturedAtUtc,
+                            notAfterUtc);
+                    }
+                }
+            }
+        }
+
+        if (updatedSnapshot is not null)
+        {
+            PopulationAuthorizationChanged?.Invoke(this, updatedSnapshot);
+            RejoinFixDiagnostics.Info("xsts-probe", "Matched XSTS NotAfter to the captured population authorization.");
+        }
+
+        return $"XSTS issuance response observed; token_present={tokenPresent}; NotAfter={(notAfterUtc is null ? "missing or invalid" : notAfterUtc.Value.ToString("O", CultureInfo.InvariantCulture))}; authorization_match={(updatedSnapshot is not null ? "yes" : "pending")}";
+    }
+
+    private static bool TryGetXstsTokenFingerprint(string tokenOrAuthorization, out string fingerprint)
+    {
+        fingerprint = "";
+        string token = tokenOrAuthorization;
+        if (token.StartsWith("XBL3.0 ", StringComparison.OrdinalIgnoreCase))
+        {
+            int separator = token.IndexOf(';');
+            if (separator < 0 || separator == token.Length - 1)
+                return false;
+            token = token[(separator + 1)..].Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(token))
+            return false;
+        fingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
+        return true;
+    }
+
     private void ObserveSmartMatchResponse(ProxyCaptureEntry entry, string body)
     {
         try
@@ -3484,7 +3934,9 @@ public class ProxyService : IDisposable
             if (hopperIndex >= 0 && hopperIndex + 1 < pathSegments.Length)
                 hopperName = Uri.UnescapeDataString(pathSegments[hopperIndex + 1]);
 
-            var estimate = new SmartMatchWaitEstimate(ticketId, hopperName, waitSeconds, giveUpSeconds, DateTimeOffset.UtcNow);
+            bool ranked = hopperName.Contains("Ranked", StringComparison.OrdinalIgnoreCase);
+            var estimate = new SmartMatchWaitEstimate(ticketId, hopperName, waitSeconds, giveUpSeconds, DateTimeOffset.UtcNow,
+                ranked ? RankedSearch.ReadRank(entry.RequestBody) : null);
             OnSmartMatchWaitEstimateChanged?.Invoke(this, estimate);
 
             RejoinFixPaths.EnsureRootDirectory();
@@ -3500,6 +3952,8 @@ public class ProxyService : IDisposable
                 entry.RequestBody,
                 responseBody = body
             }, new JsonSerializerOptions { WriteIndented = true }));
+
+
         }
         catch (Exception ex)
         {
@@ -3515,6 +3969,25 @@ public class ProxyService : IDisposable
         {
             lock (_smartMatchAuthLock)
                 return !string.IsNullOrWhiteSpace(_smartMatchServiceConfigId) && _smartMatchRequestHeaders.ContainsKey("Authorization");
+        }
+    }
+
+    public PopulationAuthorizationSnapshot? GetPopulationAuthorizationSnapshot()
+    {
+        lock (_smartMatchAuthLock)
+        {
+            if (string.IsNullOrWhiteSpace(_smartMatchServiceConfigId) ||
+                !_smartMatchRequestHeaders.TryGetValue("Authorization", out string? authorization) ||
+                string.IsNullOrWhiteSpace(authorization))
+            {
+                return null;
+            }
+
+            return new PopulationAuthorizationSnapshot(
+                authorization,
+                _smartMatchServiceConfigId,
+                _smartMatchAuthCapturedAtUtc,
+                _smartMatchNotAfterUtc);
         }
     }
 
@@ -3987,15 +4460,236 @@ public class ProxyService : IDisposable
         return 0;
     }
 
+    private void CaptureBlockedLeaveMatchSnapshot(ProxyCaptureEntry entry, int statusCode)
+    {
+        // Capture exactly what this restore's client GET received. Never load a
+        // document from disk or borrow one from another account/restart.
+        if (entry.Method != "GET" || statusCode != 200 ||
+            !_localRestoreRequests.TryGetValue(entry, out var stamp) ||
+            string.IsNullOrWhiteSpace(entry.ResponseBody))
+            return;
+
+        try
+        {
+            using var document = JsonDocument.Parse(entry.ResponseBody);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("constants", out var constants) || constants.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("properties", out var properties) || properties.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("members", out var members) || members.ValueKind != JsonValueKind.Object)
+                return;
+
+            lock (_matchActivationLock)
+            {
+                if (_stopRequested || !_pendingCrashRestore || _ghostSession is null ||
+                    stamp.Generation != _localRestoreIdentityGeneration ||
+                    !IsExactRestoreMatchUrl(entry.Url, _ghostSession.Scid, _ghostSession.TemplateName, _ghostSession.SessionName) ||
+                    !MatchRosterContainsPlayer(entry.ResponseBody, _playerXuid))
+                    return;
+
+                entry.ResponseHeaders.TryGetValue("ETag", out var etag);
+                _blockedLeaveMatchSnapshot = new BlockedLeaveMatchSnapshot(
+                    stamp.Generation, entry.Url, _playerXuid, entry.ResponseBody, etag ?? "");
+            }
+        }
+        catch (JsonException)
+        {
+            // Malformed service responses cannot become local session replies.
+        }
+    }
+
+    private string RespondToBlockedMatchLeave(SessionEventArgs session, ProxyCaptureEntry entry)
+    {
+        lock (_matchActivationLock)
+        {
+            var snapshot = _blockedLeaveMatchSnapshot;
+            bool hasCurrentSnapshot = !_stopRequested && _pendingCrashRestore && _ghostSession is not null &&
+                snapshot is not null && snapshot.Generation == _localRestoreIdentityGeneration &&
+                string.Equals(snapshot.PlayerXuid, _playerXuid, StringComparison.Ordinal) &&
+                IsExactRestoreMatchUrl(snapshot.Url, _ghostSession.Scid, _ghostSession.TemplateName, _ghostSession.SessionName) &&
+                IsExactRestoreMatchUrl(entry.Url, _ghostSession.Scid, _ghostSession.TemplateName, _ghostSession.SessionName);
+
+            string body = hasCurrentSnapshot ? snapshot!.Body : "{}";
+            session.Ok(body);
+            if (hasCurrentSnapshot)
+            {
+                var headers = session.HttpClient.Response.Headers;
+                headers.RemoveHeader("Content-Type");
+                headers.AddHeader("Content-Type", "application/json");
+                headers.RemoveHeader("ETag");
+                if (!string.IsNullOrEmpty(snapshot!.ETag))
+                    headers.AddHeader("ETag", snapshot.ETag);
+                entry.ResponseHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["Content-Type"] = "application/json",
+                    ["ETag"] = snapshot.ETag,
+                };
+            }
+            entry.StatusCode = 200;
+            entry.ResponseBody = body;
+            return body;
+        }
+    }
+
+    private LocalRestoreRequestStamp? CaptureLocalRestoreRequestStamp(string? method, string url)
+    {
+        lock (_matchActivationLock)
+        {
+            if (!string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) ||
+                _stopRequested || !_pendingCrashRestore || _ghostSession is null ||
+                _localRestoreIdentityReady is null ||
+                !IsExactRestoreMatchUrl(url, _ghostSession.Scid, _ghostSession.TemplateName, _ghostSession.SessionName))
+                return null;
+            return new LocalRestoreRequestStamp(_localRestoreIdentityGeneration);
+        }
+    }
+
+    private void CancelLocalRestoreIdentityReadiness()
+    {
+        lock (_matchActivationLock)
+        {
+            _localRestoreIdentityGeneration++;
+            _blockedLeaveMatchSnapshot = null;
+            _localRestoreIdentityReady?.TrySetResult(null);
+            _localRestoreIdentityReady = null;
+        }
+    }
+
+    private void PublishLocalRestoreIdentity()
+    {
+        // Called after the entire tuple is latched, before background MPSD sync.
+        if (_ghostSession is null || !_restoreIdentityLatched || !_ghostSessionGuidUpgraded ||
+            string.IsNullOrWhiteSpace(_playerXuid) || string.IsNullOrWhiteSpace(_restoreSubscriptionId) ||
+            _restoreChangeTypes.Count == 0 || _restoreObservedSquadMemberCount <= 0)
+            return;
+
+        _localRestoreIdentityReady?.TrySetResult(new LocalRestoreIdentity(
+            _localRestoreIdentityGeneration, _ghostSession.Scid, _ghostSession.TemplateName,
+            _ghostSession.SessionName, _playerXuid, _restoreConnectionGuid, _restoreSubscriptionId,
+            _restoreChangeTypes.ToArray(), _restoreObservedSquadMemberCount, _playerGamertag,
+            _ghostSession.SavedAt));
+    }
+
+    private static bool IsExactRestoreMatchUrl(string url, string scid, string template, string sessionName)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+            !uri.Host.Equals("sessiondirectory.xboxlive.com", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        var segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return segments.Length == 6 &&
+            segments[0].Equals("serviceconfigs", StringComparison.OrdinalIgnoreCase) &&
+            segments[1].Equals(scid, StringComparison.OrdinalIgnoreCase) &&
+            segments[2].Equals("sessionTemplates", StringComparison.OrdinalIgnoreCase) &&
+            segments[3].Equals(template, StringComparison.OrdinalIgnoreCase) &&
+            segments[4].Equals("sessions", StringComparison.OrdinalIgnoreCase) &&
+            segments[5].Equals(sessionName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsValidMissingMatchRoster(string body, string playerXuid)
+    {
+        if (string.IsNullOrWhiteSpace(playerXuid))
+            return false;
+        try
+        {
+            if (JsonNode.Parse(body) is not JsonObject root ||
+                root["members"] is not JsonObject members || root["membersInfo"] is not JsonObject info)
+                return false;
+
+            int count = info["count"]?.GetValue<int>() ?? -1;
+            int next = info["next"]?.GetValue<int>() ?? -1;
+            int accepted = info["accepted"]?.GetValue<int>() ?? 0;
+            int active = info["active"]?.GetValue<int>() ?? 0;
+            if (count != members.Count || next < 0 || next == int.MaxValue ||
+                members.ContainsKey(next.ToString()) || (next == 0 && count != 0) ||
+                accepted < 0 || accepted > count || active < 0 || active > count ||
+                members.ContainsKey(((next == 0 ? 1 : next) + 1).ToString()))
+                return false;
+            foreach (var member in members)
+            {
+                if (member.Value is not JsonObject value ||
+                    value["constants"]?["system"]?["xuid"] is not JsonValue xuid ||
+                    !xuid.TryGetValue<string>(out var memberXuid) || string.IsNullOrWhiteSpace(memberXuid) ||
+                    string.Equals(memberXuid, playerXuid, StringComparison.Ordinal))
+                    return false;
+            }
+
+            if (info["first"] is not null)
+            {
+                int cursor = info["first"]!.GetValue<int>();
+                var visited = new HashSet<int>();
+                while (cursor != next)
+                {
+                    if (!visited.Add(cursor) || members[cursor.ToString()] is not JsonObject member ||
+                        member["next"] is null)
+                        return false;
+                    cursor = member["next"]!.GetValue<int>();
+                }
+                if (visited.Count != count)
+                    return false;
+            }
+            return true;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException or FormatException or OverflowException)
+        {
+            return false;
+        }
+    }
+
+    private bool IsCurrentLocalRestoreIdentity(LocalRestoreIdentity identity, string url) =>
+        !_stopRequested && _pendingCrashRestore && _restoreIdentityLatched &&
+        identity.Generation == _localRestoreIdentityGeneration &&
+        string.Equals(identity.PlayerXuid, _playerXuid, StringComparison.Ordinal) &&
+        _ghostSession is not null && _lastMatchSession is not null &&
+        IsExactRestoreMatchUrl(url, identity.Scid, identity.TemplateName, identity.SessionName) &&
+        IsExactRestoreMatchUrl(url, _ghostSession.Scid, _ghostSession.TemplateName, _ghostSession.SessionName) &&
+        IsExactRestoreMatchUrl(url, _lastMatchSession.Scid, _lastMatchSession.TemplateName, _lastMatchSession.SessionName);
+
+    private async Task<LocalRestoreIdentity?> WaitForLocalRestoreIdentityAsync(string url, string body, long requestRestoreGeneration)
+    {
+        Task<LocalRestoreIdentity?> ready;
+        lock (_matchActivationLock)
+        {
+            if (_stopRequested || !_pendingCrashRestore || _ghostSession is null ||
+                _localRestoreIdentityReady is null ||
+                requestRestoreGeneration != _localRestoreIdentityGeneration ||
+                !IsExactRestoreMatchUrl(url, _ghostSession.Scid, _ghostSession.TemplateName, _ghostSession.SessionName) ||
+                !IsValidMissingMatchRoster(body, _playerXuid))
+                return null;
+            ready = _localRestoreIdentityReady.Task;
+        }
+
+        try
+        {
+            if (!ready.IsCompleted)
+                RejoinFixDiagnostics.Info("restore", "Missing-member fallback is waiting up to 2 seconds for MCC's fresh local squad identity; background MPSD sync is independent.");
+            var identity = await ready.WaitAsync(TimeSpan.FromSeconds(2));
+            lock (_matchActivationLock)
+                return identity is not null && IsCurrentLocalRestoreIdentity(identity, url) ? identity : null;
+        }
+        catch (TimeoutException)
+        {
+            RejoinFixDiagnostics.Warn("restore", "Fresh local squad identity did not arrive within 2 seconds; returning the missing-member MPSD body unchanged.");
+            return null;
+        }
+    }
+
     private void ResetRestoreIdentityLatch()
     {
-        _restoreIdentityLatched = false;
-        _restoreIdentitySquadSessionName = "";
-        _restoreConnectionGuid = "";
-        _restoreSubscriptionId = "";
-        _restoreChangeTypes = new List<string>();
-        _restoreObservedSquadMemberCount = 0;
-        _restoreMpsdRequestHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        lock (_matchActivationLock)
+        {
+            CancelLocalRestoreIdentityReadiness();
+            _restoreIdentityLatched = false;
+            _restoreIdentitySquadSessionName = "";
+            _restoreConnectionGuid = "";
+            _restoreSubscriptionId = "";
+            _restoreChangeTypes = new List<string>();
+            _restoreObservedSquadMemberCount = 0;
+            _restoreMpsdRequestHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (_pendingCrashRestore && !_stopRequested && _ghostSession is not null)
+                _localRestoreIdentityReady = new TaskCompletionSource<LocalRestoreIdentity?>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+        }
     }
 
     private static int ReadObservedSquadMemberCount(string requestBody)
@@ -4031,151 +4725,155 @@ public class ProxyService : IDisposable
         string requestBody,
         IReadOnlyDictionary<string, string> requestHeaders)
     {
-        if (!_pendingCrashRestore || _ghostSession is null || string.IsNullOrWhiteSpace(requestBody))
-            return;
-
-        if (!TryExtractConnectionIdentity(
-                requestBody,
-                out string newGuid,
-                out string newSubscriptionId,
-                out List<string> newChangeTypes) ||
-            string.IsNullOrWhiteSpace(newGuid))
+        lock (_matchActivationLock)
         {
-            return;
-        }
+            if (_stopRequested || !_pendingCrashRestore || _ghostSession is null || string.IsNullOrWhiteSpace(requestBody))
+                return;
 
-        string squadSessionName = TryGetSessionNameFromUrl(squadUrl);
-        if (string.IsNullOrWhiteSpace(squadSessionName))
-            return;
-
-        int observedSquadMemberCount = ReadObservedSquadMemberCount(requestBody);
-
-        if (!_restoreIdentityLatched)
-        {
-            bool isSavedPreCrashSquad =
-                !string.IsNullOrWhiteSpace(_ghostSession.ObservedSquadSessionName) &&
-                string.Equals(
-                    _ghostSession.ObservedSquadSessionName,
-                    squadSessionName,
-                    StringComparison.OrdinalIgnoreCase);
-            bool isPreCrashConnectionGuid =
-                !string.IsNullOrWhiteSpace(_ghostSessionOriginalConnectionGuid) &&
-                string.Equals(
-                    _ghostSessionOriginalConnectionGuid,
-                    newGuid,
-                    StringComparison.OrdinalIgnoreCase);
-            if (isSavedPreCrashSquad || isPreCrashConnectionGuid)
+            if (!TryExtractConnectionIdentity(
+                    requestBody,
+                    out string newGuid,
+                    out string newSubscriptionId,
+                    out List<string> newChangeTypes) ||
+                string.IsNullOrWhiteSpace(newGuid))
             {
-                RejoinFixDiagnostics.Warn(
+                return;
+            }
+
+            string squadSessionName = TryGetSessionNameFromUrl(squadUrl);
+            if (string.IsNullOrWhiteSpace(squadSessionName))
+                return;
+
+            int observedSquadMemberCount = ReadObservedSquadMemberCount(requestBody);
+
+            if (!_restoreIdentityLatched)
+            {
+                bool isSavedPreCrashSquad =
+                    !string.IsNullOrWhiteSpace(_ghostSession.ObservedSquadSessionName) &&
+                    string.Equals(
+                        _ghostSession.ObservedSquadSessionName,
+                        squadSessionName,
+                        StringComparison.OrdinalIgnoreCase);
+                bool isPreCrashConnectionGuid =
+                    !string.IsNullOrWhiteSpace(_ghostSessionOriginalConnectionGuid) &&
+                    string.Equals(
+                        _ghostSessionOriginalConnectionGuid,
+                        newGuid,
+                        StringComparison.OrdinalIgnoreCase);
+                if (isSavedPreCrashSquad || isPreCrashConnectionGuid)
+                {
+                    RejoinFixDiagnostics.Warn(
+                        "identity",
+                        $"Ignored stale post-restart squad write source {squadSessionName[..Math.Min(13, squadSessionName.Length)]}... guid={newGuid}; waiting for a fresh squad session and connection GUID.");
+                    return;
+                }
+
+                if (string.IsNullOrWhiteSpace(newSubscriptionId) ||
+                    newChangeTypes.Count == 0 ||
+                    observedSquadMemberCount <= 0 ||
+                    !requestHeaders.ContainsKey("Authorization"))
+                {
+                    RejoinFixDiagnostics.Warn(
+                        "identity",
+                        $"Ignored incomplete post-restart squad identity source {squadSessionName[..Math.Min(13, squadSessionName.Length)]}... guid={newGuid} subscription={ShortIdentityValue(newSubscriptionId)} changeTypes={FormatChangeTypes(newChangeTypes)} membercount={FormatRestoreMemberCount(observedSquadMemberCount)} authorization={(requestHeaders.ContainsKey("Authorization") ? "present" : "missing")}; waiting for one complete live identity write.");
+                    return;
+                }
+
+                _restoreIdentityLatched = true;
+                _restoreIdentitySquadSessionName = squadSessionName;
+                _restoreConnectionGuid = newGuid;
+                _restoreSubscriptionId = newSubscriptionId;
+                _restoreChangeTypes = new List<string>(newChangeTypes);
+                _restoreObservedSquadMemberCount = observedSquadMemberCount;
+                _restoreMpsdRequestHeaders = new Dictionary<string, string>(requestHeaders, StringComparer.OrdinalIgnoreCase);
+                RejoinFixDiagnostics.Info(
                     "identity",
-                    $"Ignored stale post-restart squad write source {squadSessionName[..Math.Min(13, squadSessionName.Length)]}... guid={newGuid}; waiting for a fresh squad session and connection GUID.");
-                return;
+                    $"Latched first post-restart squad identity source {squadSessionName[..Math.Min(13, squadSessionName.Length)]}... guid={newGuid} subscription={ShortIdentityValue(newSubscriptionId)} changeTypes={FormatChangeTypes(newChangeTypes)} membercount={FormatRestoreMemberCount(observedSquadMemberCount)} with current MPSD authorization context.");
+            }
+            else
+            {
+                if (!string.Equals(_restoreIdentitySquadSessionName, squadSessionName, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(_restoreConnectionGuid, newGuid, StringComparison.OrdinalIgnoreCase))
+                {
+                    RejoinFixDiagnostics.Warn(
+                        "identity",
+                        $"Ignored later squad identity {squadSessionName[..Math.Min(13, squadSessionName.Length)]}... guid={newGuid}; restore remains latched to {_restoreIdentitySquadSessionName[..Math.Min(13, _restoreIdentitySquadSessionName.Length)]}... guid={_restoreConnectionGuid}.");
+                    return;
+                }
+
+                if (!string.IsNullOrWhiteSpace(newSubscriptionId) &&
+                    !string.Equals(_restoreSubscriptionId, newSubscriptionId, StringComparison.OrdinalIgnoreCase))
+                {
+                    RejoinFixDiagnostics.Warn(
+                        "identity",
+                        $"Ignored later RTA subscription {ShortIdentityValue(newSubscriptionId)} for the latched squad identity; using {ShortIdentityValue(_restoreSubscriptionId)}.");
+                    return;
+                }
+                if (newChangeTypes.Count > 0 && !ChangeTypesMatch(_restoreChangeTypes, newChangeTypes))
+                {
+                    RejoinFixDiagnostics.Warn(
+                        "identity",
+                        $"Ignored later RTA changeTypes={FormatChangeTypes(newChangeTypes)}; using latched changeTypes={FormatChangeTypes(_restoreChangeTypes)}.");
+                    return;
+                }
+
+                if (observedSquadMemberCount > 0 &&
+                    _restoreObservedSquadMemberCount != observedSquadMemberCount)
+                {
+                    RejoinFixDiagnostics.Warn(
+                        "identity",
+                        $"Ignored later squad membercount={observedSquadMemberCount}; using first post-restart membercount={_restoreObservedSquadMemberCount}.");
+                    return;
+                }
             }
 
-            if (string.IsNullOrWhiteSpace(newSubscriptionId) ||
-                newChangeTypes.Count == 0 ||
-                observedSquadMemberCount <= 0 ||
-                !requestHeaders.ContainsKey("Authorization"))
+            _ghostSession.ConnectionGuid = _restoreConnectionGuid;
+            _ghostSession.SubscriptionId = _restoreSubscriptionId;
+            _ghostSession.ChangeTypes = new List<string>(_restoreChangeTypes);
+            _ghostSession.ObservedSquadMemberCount = _restoreObservedSquadMemberCount;
+            if (_lastMatchSession is not null &&
+                string.Equals(_lastMatchSession.SessionName, _ghostSession.SessionName, StringComparison.OrdinalIgnoreCase))
             {
-                RejoinFixDiagnostics.Warn(
+                _lastMatchSession.ConnectionGuid = _restoreConnectionGuid;
+                _lastMatchSession.SubscriptionId = _restoreSubscriptionId;
+                _lastMatchSession.ChangeTypes = new List<string>(_restoreChangeTypes);
+                _lastMatchSession.ObservedSquadMemberCount = _restoreObservedSquadMemberCount;
+                PersistSavedMatchSessionSnapshot(_lastMatchSession);
+            }
+
+            _ghostSessionGuidUpgraded =
+                string.IsNullOrWhiteSpace(_ghostSessionOriginalConnectionGuid) ||
+                !string.Equals(_ghostSessionOriginalConnectionGuid, _restoreConnectionGuid, StringComparison.OrdinalIgnoreCase);
+
+            bool completeIdentityCaptured =
+                _ghostSessionGuidUpgraded &&
+                !string.IsNullOrWhiteSpace(_restoreSubscriptionId) &&
+                _restoreChangeTypes.Count > 0 &&
+                _restoreObservedSquadMemberCount > 0;
+
+            if (completeIdentityCaptured)
+            {
+                PublishLocalRestoreIdentity();
+                int restoreMemberCount = GetObservedSquadMemberCountForRestore();
+                if (restoreMemberCount <= 0)
+                {
+                    RejoinFixDiagnostics.Warn(
+                        "restore",
+                        "Blocked MPSD sync because the first post-restart squad write did not supply an observed member count; refusing to default the restore to solo.");
+                    return;
+                }
+
+                StartGhostSessionSyncAfterIdentityCapture(
+                    _restoreConnectionGuid,
+                    _restoreSubscriptionId,
+                    new List<string>(_restoreChangeTypes));
+            }
+            else if (_ghostSessionGuidUpgraded)
+            {
+                RejoinFixDiagnostics.Info(
                     "identity",
-                    $"Ignored incomplete post-restart squad identity source {squadSessionName[..Math.Min(13, squadSessionName.Length)]}... guid={newGuid} subscription={ShortIdentityValue(newSubscriptionId)} changeTypes={FormatChangeTypes(newChangeTypes)} membercount={FormatRestoreMemberCount(observedSquadMemberCount)} authorization={(requestHeaders.ContainsKey("Authorization") ? "present" : "missing")}; waiting for one complete live identity write.");
-                return;
+                    "Latched replacement GUID but the same squad identity has not yet supplied a complete RTA subscription tuple; waiting before MPSD sync.");
             }
-
-            _restoreIdentityLatched = true;
-            _restoreIdentitySquadSessionName = squadSessionName;
-            _restoreConnectionGuid = newGuid;
-            _restoreSubscriptionId = newSubscriptionId;
-            _restoreChangeTypes = new List<string>(newChangeTypes);
-            _restoreObservedSquadMemberCount = observedSquadMemberCount;
-            _restoreMpsdRequestHeaders = new Dictionary<string, string>(requestHeaders, StringComparer.OrdinalIgnoreCase);
-            RejoinFixDiagnostics.Info(
-                "identity",
-                $"Latched first post-restart squad identity source {squadSessionName[..Math.Min(13, squadSessionName.Length)]}... guid={newGuid} subscription={ShortIdentityValue(newSubscriptionId)} changeTypes={FormatChangeTypes(newChangeTypes)} membercount={FormatRestoreMemberCount(observedSquadMemberCount)} with current MPSD authorization context.");
-        }
-        else
-        {
-            if (!string.Equals(_restoreIdentitySquadSessionName, squadSessionName, StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(_restoreConnectionGuid, newGuid, StringComparison.OrdinalIgnoreCase))
-            {
-                RejoinFixDiagnostics.Warn(
-                    "identity",
-                    $"Ignored later squad identity {squadSessionName[..Math.Min(13, squadSessionName.Length)]}... guid={newGuid}; restore remains latched to {_restoreIdentitySquadSessionName[..Math.Min(13, _restoreIdentitySquadSessionName.Length)]}... guid={_restoreConnectionGuid}.");
-                return;
-            }
-
-            if (!string.IsNullOrWhiteSpace(newSubscriptionId) &&
-                !string.Equals(_restoreSubscriptionId, newSubscriptionId, StringComparison.OrdinalIgnoreCase))
-            {
-                RejoinFixDiagnostics.Warn(
-                    "identity",
-                    $"Ignored later RTA subscription {ShortIdentityValue(newSubscriptionId)} for the latched squad identity; using {ShortIdentityValue(_restoreSubscriptionId)}.");
-                return;
-            }
-            if (newChangeTypes.Count > 0 && !ChangeTypesMatch(_restoreChangeTypes, newChangeTypes))
-            {
-                RejoinFixDiagnostics.Warn(
-                    "identity",
-                    $"Ignored later RTA changeTypes={FormatChangeTypes(newChangeTypes)}; using latched changeTypes={FormatChangeTypes(_restoreChangeTypes)}.");
-                return;
-            }
-
-            if (observedSquadMemberCount > 0 &&
-                _restoreObservedSquadMemberCount != observedSquadMemberCount)
-            {
-                RejoinFixDiagnostics.Warn(
-                    "identity",
-                    $"Ignored later squad membercount={observedSquadMemberCount}; using first post-restart membercount={_restoreObservedSquadMemberCount}.");
-                return;
-            }
-        }
-
-        _ghostSession.ConnectionGuid = _restoreConnectionGuid;
-        _ghostSession.SubscriptionId = _restoreSubscriptionId;
-        _ghostSession.ChangeTypes = new List<string>(_restoreChangeTypes);
-        _ghostSession.ObservedSquadMemberCount = _restoreObservedSquadMemberCount;
-        if (_lastMatchSession is not null &&
-            string.Equals(_lastMatchSession.SessionName, _ghostSession.SessionName, StringComparison.OrdinalIgnoreCase))
-        {
-            _lastMatchSession.ConnectionGuid = _restoreConnectionGuid;
-            _lastMatchSession.SubscriptionId = _restoreSubscriptionId;
-            _lastMatchSession.ChangeTypes = new List<string>(_restoreChangeTypes);
-            _lastMatchSession.ObservedSquadMemberCount = _restoreObservedSquadMemberCount;
-            PersistSavedMatchSessionSnapshot(_lastMatchSession);
-        }
-
-        _ghostSessionGuidUpgraded =
-            string.IsNullOrWhiteSpace(_ghostSessionOriginalConnectionGuid) ||
-            !string.Equals(_ghostSessionOriginalConnectionGuid, _restoreConnectionGuid, StringComparison.OrdinalIgnoreCase);
-
-        bool completeIdentityCaptured =
-            _ghostSessionGuidUpgraded &&
-            !string.IsNullOrWhiteSpace(_restoreSubscriptionId) &&
-            _restoreChangeTypes.Count > 0 &&
-            _restoreObservedSquadMemberCount > 0;
-
-        if (completeIdentityCaptured)
-        {
-            int restoreMemberCount = GetObservedSquadMemberCountForRestore();
-            if (restoreMemberCount <= 0)
-            {
-                RejoinFixDiagnostics.Warn(
-                    "restore",
-                    "Blocked MPSD sync because the first post-restart squad write did not supply an observed member count; refusing to default the restore to solo.");
-                return;
-            }
-
-            StartGhostSessionSyncAfterIdentityCapture(
-                _restoreConnectionGuid,
-                _restoreSubscriptionId,
-                new List<string>(_restoreChangeTypes));
-        }
-        else if (_ghostSessionGuidUpgraded)
-        {
-            RejoinFixDiagnostics.Info(
-                "identity",
-                "Latched replacement GUID but the same squad identity has not yet supplied a complete RTA subscription tuple; waiting before MPSD sync.");
         }
     }
 
@@ -4224,7 +4922,7 @@ public class ProxyService : IDisposable
     {
         lock (_ghostSessionSyncLock)
         {
-            if (!_pendingCrashRestore ||
+            if (_stopRequested || !_pendingCrashRestore ||
                 _ghostSession is null ||
                 !_ghostSessionGuidUpgraded ||
                 string.IsNullOrWhiteSpace(replacementGuid) ||
@@ -4590,6 +5288,156 @@ public class ProxyService : IDisposable
         }
     }
 
+    private static bool TryRepairDiscoveryPlayer(
+        string body,
+        string sessionName,
+        string playerXuid,
+        out string repairedBody)
+    {
+        repairedBody = body;
+        if (string.IsNullOrWhiteSpace(sessionName) || string.IsNullOrWhiteSpace(playerXuid))
+            return false;
+
+        try
+        {
+            if (JsonNode.Parse(body) is not JsonObject root || root["results"] is not JsonArray results)
+                return false;
+
+            foreach (var item in results)
+            {
+                if (item is not JsonObject result ||
+                    result["sessionRef"] is not JsonObject sessionRef ||
+                    sessionRef["name"] is not JsonValue name ||
+                    !name.TryGetValue<string>(out var nameValue) ||
+                    !string.Equals(nameValue, sessionName, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                // Discovery membership belongs on the result, not sessionRef.
+                result["xuid"] = playerXuid;
+                repairedBody = root.ToJsonString();
+                return true;
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException)
+        {
+        }
+
+        return false;
+    }
+
+    private static bool TryReconstructMatchMember(
+        string body,
+        string playerXuid,
+        string connectionGuid,
+        string subscriptionId,
+        IReadOnlyList<string> changeTypes,
+        int restoreMemberCount,
+        string gamertag,
+        DateTime savedAt,
+        out string repairedBody,
+        out string memberJson,
+        out int memberIndex)
+    {
+        repairedBody = body;
+        memberJson = "";
+        memberIndex = -1;
+        if (restoreMemberCount <= 0 || string.IsNullOrWhiteSpace(playerXuid) ||
+            MatchRosterContainsPlayer(body, playerXuid))
+            return false;
+
+        try
+        {
+            if (JsonNode.Parse(body) is not JsonObject root ||
+                root["members"] is not JsonObject members || root["membersInfo"] is not JsonObject info)
+                return false;
+
+            int count = info["count"]?.GetValue<int>() ?? -1;
+            int next = info["next"]?.GetValue<int>() ?? -1;
+            int accepted = info["accepted"]?.GetValue<int>() ?? 0;
+            int active = info["active"]?.GetValue<int>() ?? 0;
+            if (count != members.Count || next < 0 || members.ContainsKey(next.ToString()) ||
+                accepted < 0 || accepted > count || active < 0 || active > count)
+                return false;
+
+            // Partial rosters cannot be extended without guessing their missing
+            // links. Preserve those responses, including all existing members.
+            if (info["first"] is not null)
+            {
+                int cursor = info["first"]!.GetValue<int>();
+                var visited = new HashSet<int>();
+                while (cursor != next)
+                {
+                    if (!visited.Add(cursor) ||
+                        members[cursor.ToString()] is not JsonObject member || member["next"] is null)
+                        return false;
+                    cursor = member["next"]!.GetValue<int>();
+                }
+                if (visited.Count != count)
+                    return false;
+            }
+
+            // The historical empty-roster fallback starts at slot 1. A nonempty
+            // roster's tail must continue to point at the slot we actually add.
+            if (next == 0)
+            {
+                if (count != 0)
+                    return false;
+                next = 1;
+            }
+            int newNext = checked(next + 1);
+            if (members.ContainsKey(newNext.ToString()))
+                return false;
+
+            var system = new JsonObject { ["active"] = true, ["connection"] = connectionGuid };
+            if (!string.IsNullOrWhiteSpace(subscriptionId))
+            {
+                system["subscription"] = new JsonObject
+                {
+                    ["id"] = subscriptionId,
+                    ["changeTypes"] = JsonSerializer.SerializeToNode(
+                        changeTypes.Count > 0 ? changeTypes : new[] { "everything" }),
+                };
+            }
+            var properties = new JsonObject { ["system"] = system };
+            if (restoreMemberCount > 1)
+                properties["custom"] = new JsonObject { ["membercount"] = restoreMemberCount };
+
+            // Build only a fresh, minimal member. Stale ticket/team/PartyID
+            // metadata must never cross into the new live identity.
+            var restoredMember = new JsonObject
+            {
+                ["next"] = newNext,
+                ["joinTime"] = savedAt.ToString("O"),
+                ["constants"] = new JsonObject
+                {
+                    ["system"] = new JsonObject { ["xuid"] = playerXuid, ["index"] = next },
+                },
+                ["properties"] = properties,
+                ["gamertag"] = gamertag,
+                ["activeTitleId"] = "1144039928",
+            };
+            members.Add(next.ToString(), restoredMember);
+            info["next"] = newNext;
+            info["count"] = checked(count + 1);
+            info["accepted"] = checked(accepted + 1);
+            info["active"] = checked(active + 1);
+            if (count == 0)
+                info["first"] = next;
+
+            string serializedBody = root.ToJsonString();
+            string serializedMember = "\"" + next + "\":" + restoredMember.ToJsonString();
+            repairedBody = serializedBody;
+            memberJson = serializedMember;
+            memberIndex = next;
+            return true;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException or FormatException or OverflowException)
+        {
+        }
+
+        return false;
+    }
+
     private static string BuildMatchIdentityPutBody(
         string connectionGuid,
         string subscriptionId,
@@ -4680,6 +5528,7 @@ public class ProxyService : IDisposable
                 using var getReq = new HttpRequestMessage(HttpMethod.Get, restoreSession.SessionUrl);
                 AddGhostSessionAuthHeaders(getReq, currentMpsdRequestHeaders);
                 using var getResp = await client.SendAsync(getReq, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
 
                 if (!getResp.IsSuccessStatusCode)
                 {
@@ -4711,6 +5560,8 @@ public class ProxyService : IDisposable
                 putReq.Headers.TryAddWithoutValidation("If-Match", etag);
                 AddGhostSessionAuthHeaders(putReq, currentMpsdRequestHeaders);
                 using var putResp = await client.SendAsync(putReq, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+
 
                 RejoinFixDiagnostics.Info(
                     "restore",
@@ -4723,9 +5574,11 @@ public class ProxyService : IDisposable
                     using var verifyReq = new HttpRequestMessage(HttpMethod.Get, restoreSession.SessionUrl);
                     AddGhostSessionAuthHeaders(verifyReq, currentMpsdRequestHeaders);
                     using var verifyResp = await client.SendAsync(verifyReq, cancellationToken);
+                    cancellationToken.ThrowIfCancellationRequested();
                     if (verifyResp.IsSuccessStatusCode)
                     {
                         string verifiedBody = await verifyResp.Content.ReadAsStringAsync(cancellationToken);
+                        cancellationToken.ThrowIfCancellationRequested();
                         if (MatchMemberHasIdentity(
                                 verifiedBody,
                                 _playerXuid,
@@ -4864,7 +5717,8 @@ public sealed record SmartMatchWaitEstimate(
     string HopperName,
     int WaitSeconds,
     int GiveUpSeconds,
-    DateTimeOffset CapturedAtUtc);
+    DateTimeOffset CapturedAtUtc,
+    double? SearchRank = null);
 
 public sealed record HopperPopulationResult(
     string HopperName,

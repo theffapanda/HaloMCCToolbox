@@ -7,11 +7,7 @@ namespace HaloToolbox;
 
 internal static class RejoinFixPaths
 {
-    public static string RootDirectory =>
-        Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "HaloMCCToolbox",
-            "RejoinFix");
+    public static string RootDirectory => Path.Combine(App.ToolboxDataRoot, "RejoinFix");
 
     public static string LastHandleFile => Path.Combine(RootDirectory, "last-handle.json");
     public static string LastMatchSessionFile => Path.Combine(RootDirectory, "last-match-session.json");

@@ -7,6 +7,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows;
@@ -28,6 +29,9 @@ namespace HaloToolbox
 {
     public partial class MainWindow : Window
     {
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool AllowSetForegroundWindow(uint processId);
+
         private ObservableCollection<MapEntry> _maps = new();
 
         // -- Official Halo 3 multiplayer map filenames => display names --
@@ -179,6 +183,12 @@ namespace HaloToolbox
         private bool _logFlushScheduled;
         private const int MaxSessionLogLines = 2000;
         private readonly ProxyService _rejoinProxy = new();
+        private Process? _xstsLifelineProcess;
+        private bool _xstsLifelineBusy;
+        private int _relayNextPopulationAuthorization;
+        private readonly PopulationTokenRelay _populationTokenRelay = new();
+        private CancellationTokenSource _populationRelayCancellation = new();
+        private bool _populationRelayUiLoading;
         private readonly NetworkStatsMonitor _networkStatsMonitor = new();
         private readonly GameServerConnectionMonitor _gameServerConnectionMonitor = new();
         private readonly ObsOverlayServer _obsOverlayServer = new();
@@ -222,8 +232,7 @@ namespace HaloToolbox
         private GameServerInfo? _trustedDedicatedServer;
         private bool _mainWindowInitialized;
         private bool _rejoinWinHttpManualNeeded;
-        private readonly object _rejoinCrashWatchLock = new();
-        private readonly Dictionary<int, Process> _rejoinWatchedMccProcesses = new();
+        private readonly RejoinProcessWatchRegistry<Process> _rejoinWatchedMccProcesses = new();
         private readonly System.Windows.Threading.DispatcherTimer _rejoinCrashWatchTimer;
         private SteamFirewallState _steamFirewallUiState = SteamFirewallState.Missing;
         private readonly SemaphoreSlim _steamFirewallAutoLock = new(1, 1);
@@ -378,6 +387,11 @@ namespace HaloToolbox
         public MainWindow()
         {
             InitializeComponent();
+            // Restoring the last section can create Playlist Info immediately.
+            // Give all lazily created tabs the saved installation before that happens.
+            TxtMccPath.Text = App.LoadMccInstallationPath();
+            _playlistsMccPath = TxtMccPath.Text;
+            TxtMccPath.TextChanged += TxtMccPath_TextChanged;
             _matchmakingPopulationTimer = new System.Windows.Threading.DispatcherTimer
             {
                 Interval = TimeSpan.FromSeconds(10)
@@ -421,9 +435,6 @@ namespace HaloToolbox
             SetRejoinFirewallCheckbox(
                 ChkRejoinFixFirewallMatchmaking,
                 string.Equals(savedRejoinFirewallMode, "Matchmaking", StringComparison.OrdinalIgnoreCase));
-            TxtMccPath.Text = App.LoadMccInstallationPath();
-            _playlistsMccPath = TxtMccPath.Text;
-            TxtMccPath.TextChanged += TxtMccPath_TextChanged;
             UpdateMccEditionUi();
             MapList.ItemsSource = _maps;
             FirewallRuleTable.ItemsSource = _firewallRuleRows;
@@ -450,6 +461,12 @@ namespace HaloToolbox
             SessionStatsObsOnlyToggle.IsChecked = _sessionStatsObsOnly;
             CombinedNetworkSessionObsOnlyToggle.IsChecked = _combinedNetworkSessionObsOnly;
             StatsRefreshObsOverlayUi();
+            InitializePopulationTokenRelay();
+            _rejoinProxy.PopulationAuthorizationChanged += (_, snapshot) =>
+            {
+                if (Interlocked.Exchange(ref _relayNextPopulationAuthorization, 0) == 1)
+                    _ = RelayPopulationAuthorizationAsync(force: true, snapshot);
+            };
             _rejoinProxy.WinHttpManualSetRequired += (_, command) =>
                 Dispatcher.InvokeAsync(() =>
                 {
@@ -577,6 +594,9 @@ namespace HaloToolbox
                 _gameServerConnectionMonitor.Dispose();
                 _networkStatsMonitor.Dispose();
                 _obsOverlayServer.Dispose();
+                _populationRelayCancellation.Cancel();
+                _populationRelayCancellation.Dispose();
+                _populationTokenRelay.Dispose();
                 _rejoinProxy.Dispose();
                 _matchmakingPopulationTimer.Stop();
                 _statsWaypointTokenTimer.Stop();
@@ -724,6 +744,7 @@ namespace HaloToolbox
                 "Vpn" => VpnSection,
                 "Stats" => StatsSection,
                 "Population" => PopulationSection,
+                "Relay" => RelaySection,
                 "MatchHistory" => MatchHistorySection,
                 "BanChecker" => BanCheckerSection,
                 "Theater" => TheaterSection,
@@ -844,6 +865,7 @@ namespace HaloToolbox
                 : ReferenceEquals(selectedTab, VpnSection) ? SidebarVpnButton
                 : ReferenceEquals(selectedTab, StatsSection) ? SidebarStatsButton
                 : ReferenceEquals(selectedTab, PopulationSection) ? SidebarPopulationButton
+                : ReferenceEquals(selectedTab, RelaySection) ? SidebarRelayButton
                 : ReferenceEquals(selectedTab, MatchHistorySection) ? SidebarMatchHistoryButton
                 : ReferenceEquals(selectedTab, BanCheckerSection) ? SidebarBanCheckerButton
                 : ReferenceEquals(selectedTab, DownpatchSection) ? SidebarDownpatchButton
@@ -884,8 +906,8 @@ namespace HaloToolbox
 
             SetToolboxStatusText(
                 HomeFeaturesStatus,
-                _rejoinProxy.IsRunning ? "● ON" : "● OFF",
-                _rejoinProxy.IsRunning ? "#39FF14" : "#71869A");
+                _rejoinProxy.IsRunning ? (_rejoinWinHttpManualNeeded ? "SETUP NEEDED" : "● ON") : "● OFF",
+                _rejoinProxy.IsRunning ? (_rejoinWinHttpManualNeeded ? "#FF6A00" : "#39FF14") : "#71869A");
         }
 
         private bool IsMicrosoftStoreInstallation =>
@@ -3216,6 +3238,9 @@ echo All tasks complete.
 
         private void StartRejoinCrashWatcher()
         {
+            // A callback claimed by a previous watcher run must not arm a
+            // newly started proxy after waiting in the dispatcher queue.
+            StopRejoinCrashWatcher();
             PollMccProcessesForRejoinCrashRestore();
             _rejoinCrashWatchTimer.Start();
             RejoinFixDiagnostics.Info("restore", "MCC process watcher started; all exits during a saved match will arm crash restore.");
@@ -3225,15 +3250,10 @@ echo All tasks complete.
         {
             _rejoinCrashWatchTimer.Stop();
 
-            lock (_rejoinCrashWatchLock)
+            foreach (var watch in _rejoinWatchedMccProcesses.Clear())
             {
-                foreach (var process in _rejoinWatchedMccProcesses.Values)
-                {
-                    try { process.Exited -= MccProcess_Exited; } catch { }
-                    try { process.Dispose(); } catch { }
-                }
-
-                _rejoinWatchedMccProcesses.Clear();
+                try { watch.Process.Exited -= MccProcess_Exited; } catch { }
+                try { watch.Process.Dispose(); } catch { }
             }
         }
 
@@ -3258,30 +3278,26 @@ echo All tasks complete.
             }
 
             var liveProcessIds = new HashSet<int>(processes.Select(process => process.Id));
-            List<int> vanishedProcessIds = new();
-
-            lock (_rejoinCrashWatchLock)
+            foreach (var watch in _rejoinWatchedMccProcesses.Snapshot())
             {
-                foreach (int watchedPid in _rejoinWatchedMccProcesses.Keys.ToList())
+                bool exited = !liveProcessIds.Contains(watch.ProcessId);
+                if (!exited)
                 {
-                    if (liveProcessIds.Contains(watchedPid))
-                        continue;
-
-                    vanishedProcessIds.Add(watchedPid);
-                    if (_rejoinWatchedMccProcesses.Remove(watchedPid, out var vanishedProcess))
+                    try { exited = watch.Process.HasExited; } catch { }
+                    if (!exited)
                     {
-                        try { vanishedProcess.Exited -= MccProcess_Exited; } catch { }
-                        try { vanishedProcess.Dispose(); } catch { }
+                        DateTime? liveStartedAtUtc = null;
+                        try
+                        {
+                            liveStartedAtUtc = processes.First(process => process.Id == watch.ProcessId)
+                                .StartTime.ToUniversalTime();
+                        }
+                        catch { }
+                        exited = RejoinProcessWatchRegistry<Process>.HasKnownReplacement(watch, liveStartedAtUtc);
                     }
                 }
-            }
-
-            foreach (int vanishedPid in vanishedProcessIds)
-            {
-                RejoinFixDiagnostics.Warn(
-                    "restore",
-                    $"MCC process vanished before the Exited event fired pid={vanishedPid}; treating as unexpected exit.");
-                Dispatcher.InvokeAsync(() => ArmRejoinCrashRestoreFromMccExit(vanishedPid, null));
+                if (exited && _rejoinWatchedMccProcesses.TryClaim(watch.ProcessId, watch.Process, out var claimed))
+                    CompleteWatchedMccExit(claimed!, "poll");
             }
 
             foreach (var process in processes)
@@ -3289,16 +3305,13 @@ echo All tasks complete.
                 bool keepProcess = false;
                 try
                 {
-                    lock (_rejoinCrashWatchLock)
-                    {
-                        if (_rejoinWatchedMccProcesses.ContainsKey(process.Id))
-                            continue;
-
-                        process.EnableRaisingEvents = true;
-                        process.Exited += MccProcess_Exited;
-                        _rejoinWatchedMccProcesses[process.Id] = process;
-                        keepProcess = true;
-                    }
+                    DateTime? startedAtUtc = null;
+                    try { startedAtUtc = process.StartTime.ToUniversalTime(); } catch { }
+                    if (_rejoinWatchedMccProcesses.Register(process.Id, startedAtUtc, process) is null)
+                        continue;
+                    keepProcess = true;
+                    process.Exited += MccProcess_Exited;
+                    process.EnableRaisingEvents = true;
 
                     if (process.HasExited)
                         MccProcess_Exited(process, EventArgs.Empty);
@@ -3306,6 +3319,8 @@ echo All tasks complete.
                 catch (Exception ex)
                 {
                     RejoinFixDiagnostics.Warn("restore", $"Failed to watch MCC process: {ex.Message}");
+                    // Keep a registered process for polling if event access is
+                    // unavailable; only its owner may remove/dispose its ticket.
                 }
                 finally
                 {
@@ -3323,39 +3338,34 @@ echo All tasks complete.
                 return;
 
             int pid = 0;
-            int exitCode = 0;
-            bool hasExitCode = false;
-
             try { pid = process.Id; } catch { }
-            try
-            {
-                exitCode = process.ExitCode;
-                hasExitCode = true;
-            }
-            catch
-            {
-                // If Windows will not give us an exit code, treat disappearance as abnormal.
-            }
-
-            lock (_rejoinCrashWatchLock)
-            {
-                if (pid != 0)
-                    _rejoinWatchedMccProcesses.Remove(pid);
-            }
-
-            try { process.Exited -= MccProcess_Exited; } catch { }
-            try { process.Dispose(); } catch { }
-
-            RejoinFixDiagnostics.Warn(
-                "restore",
-                $"Observed MCC process exit{FormatExitCode(pid, hasExitCode ? exitCode : null)}; evaluating saved match for restore.");
-
-            Dispatcher.InvokeAsync(() => ArmRejoinCrashRestoreFromMccExit(pid, hasExitCode ? exitCode : null));
+            if (pid != 0 && _rejoinWatchedMccProcesses.TryClaim(pid, process, out var watch))
+                CompleteWatchedMccExit(watch!, "event");
         }
 
-        private void ArmRejoinCrashRestoreFromMccExit(int pid, int? exitCode)
+        private void CompleteWatchedMccExit(RejoinProcessWatch<Process> watch, string source)
         {
-            if (!_rejoinProxy.IsRunning)
+            // Capture immutable lifetime evidence before disposing the Process
+            // and before the dispatcher can be delayed by restart/UI activity.
+            var observedAtUtc = DateTime.UtcNow;
+            DateTime? exitedAtUtc = null;
+            int? exitCode = null;
+            try { exitedAtUtc = watch.Process.ExitTime.ToUniversalTime(); } catch { }
+            try { exitCode = watch.Process.ExitCode; } catch { }
+            try { watch.Process.Exited -= MccProcess_Exited; } catch { }
+            try { watch.Process.Dispose(); } catch { }
+
+            var exit = new MccExitObservation(watch.Id, watch.ProcessId,
+                watch.StartedAtUtc, exitedAtUtc, observedAtUtc, exitCode, watch.Epoch);
+            RejoinFixDiagnostics.Warn("restore",
+                $"Observed MCC process exit via {source}{FormatExitCode(exit.ProcessId, exit.ExitCode)} watch={exit.WatchId}; " +
+                $"exit time={(exit.ExitedAtUtc?.ToString("O") ?? "unavailable (observation time only)")}; evaluating saved match.");
+            Dispatcher.InvokeAsync(() => ArmRejoinCrashRestoreFromMccExit(exit));
+        }
+
+        private void ArmRejoinCrashRestoreFromMccExit(MccExitObservation exit)
+        {
+            if (!_rejoinProxy.IsRunning || !_rejoinWatchedMccProcesses.IsCurrentEpoch(exit.WatcherEpoch))
                 return;
 
             var matchSession = TryLoadSavedRejoinMatchSession();
@@ -3363,14 +3373,20 @@ echo All tasks complete.
             {
             RejoinFixDiagnostics.Warn(
                 "restore",
-                $"MCC exited{FormatExitCode(pid, exitCode)}, but no saved matchmaking session was available.");
+                $"MCC exited{FormatExitCode(exit.ProcessId, exit.ExitCode)}, but no saved matchmaking session was available.");
                 return;
             }
 
-            _rejoinProxy.SetPendingCrashRestore(matchSession);
+            var result = _rejoinProxy.ArmCrashRestoreFromProcessExit(matchSession, exit);
+            if (result != RejoinExitArmResult.Armed)
+            {
+                RejoinFixDiagnostics.Info("restore",
+                    $"Kept current recovery state for MCC exit watch={exit.WatchId}: {result}.");
+                return;
+            }
             RejoinFixDiagnostics.Warn(
                 "restore",
-                $"MCC exited{FormatExitCode(pid, exitCode)}; armed crash restore for {matchSession.TemplateName}/{matchSession.SessionShort}.");
+                $"MCC exited{FormatExitCode(exit.ProcessId, exit.ExitCode)}; armed crash restore for {matchSession.TemplateName}/{matchSession.SessionShort}.");
             AppendLog("[REJOIN]", $"MCC exited; armed crash restore for {matchSession.SessionShort}.", "#FF6A00");
             SetStatus("Rejoin crash restore armed.", "#FF6A00");
             UpdateRejoinFixUi();
@@ -3420,14 +3436,21 @@ echo All tasks complete.
             PopulationStartProxyButton.Content = isRunning ? "PROXY RUNNING" : "START PROXY";
             PopulationStartProxyButton.IsEnabled = !isRunning;
             HomeProxyToggleButton.Content = isRunning ? "STOP PROXY" : "START PROXY";
+            HomeXstsLifelineButton.IsEnabled = isRunning && !_xstsLifelineBusy;
+            HomeXstsLifelineButton.Content = _xstsLifelineBusy ? "REFRESHING..." : "REFRESH XSTS";
+            if (!_xstsLifelineBusy && !isRunning)
+            {
+                HomeXstsLifelineStatusText.Text = "Start the proxy to refresh the XSTS token.";
+                HomeXstsLifelineStatusText.Foreground = Brush("#71869A");
+            }
             SidebarFeaturesToggleButton.Content = isRunning ? "STOP" : "START";
             SidebarFeaturesToggleButton.ToolTip = isRunning
                 ? "Stop the MCC data proxy without leaving this page"
                 : "Start the MCC data proxy without leaving this page";
             SetToolboxStatusText(
                 HomeFeaturesStatus,
-                isRunning ? "● ON" : "● OFF",
-                isRunning ? "#39FF14" : "#71869A");
+                isRunning ? (_rejoinWinHttpManualNeeded ? "SETUP NEEDED" : "● ON") : "● OFF",
+                isRunning ? (_rejoinWinHttpManualNeeded ? "#FF6A00" : "#39FF14") : "#71869A");
             TxtRejoinRecoveryStatus.Text = isRunning
                 ? "● REJOIN RECOVERY · CORE · ACTIVE"
                 : "○ REJOIN RECOVERY · CORE · STARTS WITH PROXY";
@@ -5301,6 +5324,188 @@ try {{
             }
         }
 
+        private void HomeXstsLifelineButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_xstsLifelineBusy)
+                return;
+
+            if (!_rejoinProxy.IsRunning)
+            {
+                HomeXstsLifelineStatusText.Text = "Start the MCC data proxy first.";
+                HomeXstsLifelineStatusText.Foreground = Brush("#FF6A00");
+                return;
+            }
+
+            if (!IsRunningAsAdministrator())
+            {
+                HomeXstsLifelineStatusText.Text = "Run Toolbox as Administrator to launch MCC.";
+                HomeXstsLifelineStatusText.Foreground = Brush("#FF6A00");
+                return;
+            }
+
+            try
+            {
+                Interlocked.Exchange(ref _relayNextPopulationAuthorization, 1);
+                string scriptPath = ExtractXstsLifelineScript();
+                string windowsPowerShell = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                    "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+                if (!File.Exists(windowsPowerShell))
+                    throw new FileNotFoundException("Windows PowerShell could not be found.", windowsPowerShell);
+
+                var startInfo = new ProcessStartInfo
+                {
+                    FileName = windowsPowerShell,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                startInfo.ArgumentList.Add("-NoProfile");
+                startInfo.ArgumentList.Add("-NonInteractive");
+                startInfo.ArgumentList.Add("-ExecutionPolicy");
+                startInfo.ArgumentList.Add("Bypass");
+                startInfo.ArgumentList.Add("-File");
+                startInfo.ArgumentList.Add(scriptPath);
+                startInfo.ArgumentList.Add("-ToolboxRoot");
+                startInfo.ArgumentList.Add(App.ToolboxDataRoot);
+
+                var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
+                process.OutputDataReceived += (_, args) =>
+                {
+                    if (!string.IsNullOrWhiteSpace(args.Data))
+                        Dispatcher.BeginInvoke(() => UpdateXstsLifelineStatusFromOutput(args.Data));
+                };
+                process.ErrorDataReceived += (_, args) =>
+                {
+                    if (!string.IsNullOrWhiteSpace(args.Data))
+                        Dispatcher.BeginInvoke(() => UpdateXstsLifelineStatusFromOutput(args.Data));
+                };
+                process.Exited += (_, _) => Dispatcher.BeginInvoke(() => FinishXstsLifeline(process));
+
+                _xstsLifelineBusy = true;
+                HomeXstsLifelineButton.IsEnabled = false;
+                HomeXstsLifelineButton.Content = "LAUNCHING...";
+                HomeXstsLifelineStatusText.Text = "Launching muted MCC for a fresh XSTS token...";
+                HomeXstsLifelineStatusText.Foreground = Brush("#00C8FF");
+
+                if (!process.Start())
+                    throw new InvalidOperationException("The MCC token refresh process did not start.");
+
+                _xstsLifelineProcess = process;
+                bool foregroundPermissionGranted = AllowSetForegroundWindow((uint)process.Id);
+                if (!foregroundPermissionGranted)
+                {
+                    HomeXstsLifelineStatusText.Text = "Windows did not grant MCC foreground input; launcher will retry.";
+                    HomeXstsLifelineStatusText.Foreground = Brush("#FF6A00");
+                }
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+            }
+            catch (Exception ex)
+            {
+                Interlocked.Exchange(ref _relayNextPopulationAuthorization, 0);
+                _xstsLifelineBusy = false;
+                _xstsLifelineProcess = null;
+                HomeXstsLifelineStatusText.Text = $"Could not start token refresh: {ex.Message}";
+                HomeXstsLifelineStatusText.Foreground = Brush("#FF2D55");
+                UpdateRejoinFixUi();
+            }
+        }
+
+        private static string ExtractXstsLifelineScript()
+        {
+            string scriptsDirectory = Path.Combine(
+                App.ToolboxDataRoot, "Scripts");
+            Directory.CreateDirectory(scriptsDirectory);
+            string scriptPath = Path.Combine(scriptsDirectory, "launch-mcc-token-lifeline.ps1");
+
+            using Stream? resource = typeof(MainWindow).Assembly.GetManifestResourceStream(
+                "HaloToolbox.Tools.launch-mcc-token-lifeline.ps1");
+            if (resource is null)
+                throw new FileNotFoundException("The bundled XSTS token refresh script is missing.");
+
+            using var output = File.Create(scriptPath);
+            resource.CopyTo(output);
+            return scriptPath;
+        }
+
+        private void UpdateXstsLifelineStatusFromOutput(string line)
+        {
+            if (line.Contains("MCC is already running", StringComparison.OrdinalIgnoreCase))
+            {
+                HomeXstsLifelineStatusText.Text = "MCC is already open. Close it, then retry.";
+                HomeXstsLifelineStatusText.Foreground = Brush("#FF6A00");
+            }
+            else if (line.Contains("Waiting for a fresh XSTS issuance", StringComparison.OrdinalIgnoreCase))
+            {
+                HomeXstsLifelineStatusText.Text = "Waiting for the proxy to capture and relay a fresh token...";
+                HomeXstsLifelineStatusText.Foreground = Brush("#00C8FF");
+            }
+            else if (line.Contains("[InputNativeV7]", StringComparison.OrdinalIgnoreCase))
+            {
+                HomeXstsLifelineStatusText.Text = line.Contains("Could not activate", StringComparison.OrdinalIgnoreCase)
+                    ? "Bringing MCC forward before clicking its start prompt..."
+                    : "Dismissing MCC's start prompt...";
+                HomeXstsLifelineStatusText.Foreground = Brush("#00C8FF");
+            }
+            else if (line.Contains("Toolbox captured a fresh XSTS token", StringComparison.OrdinalIgnoreCase))
+            {
+                HomeXstsLifelineStatusText.Text = "Captures complete; closing MCC...";
+                HomeXstsLifelineStatusText.Foreground = Brush("#39FF14");
+            }
+            else if (line.Contains("ERROR:", StringComparison.OrdinalIgnoreCase))
+            {
+                HomeXstsLifelineStatusText.Text = line.Length > 140 ? line[..140] : line;
+                HomeXstsLifelineStatusText.Foreground = Brush("#FF2D55");
+            }
+        }
+
+        private void FinishXstsLifeline(Process process)
+        {
+            Interlocked.Exchange(ref _relayNextPopulationAuthorization, 0);
+            int exitCode;
+            try { exitCode = process.ExitCode; }
+            catch { exitCode = -1; }
+
+            bool alreadyRunning = false;
+            try
+            {
+                string runLogPath = Path.Combine(
+                    App.ToolboxDataRoot, "mcc-token-lifeline.log");
+                alreadyRunning = File.Exists(runLogPath)
+                    && File.ReadLines(runLogPath).TakeLast(20)
+                        .Any(line => line.Contains("ERROR: MCC is already running", StringComparison.OrdinalIgnoreCase));
+            }
+            catch { }
+
+            if (ReferenceEquals(_xstsLifelineProcess, process))
+                _xstsLifelineProcess = null;
+            _xstsLifelineBusy = false;
+
+            if (exitCode == 0)
+            {
+                HomeXstsLifelineStatusText.Text = "Fresh XSTS token and population authorization captured; MCC closed.";
+                HomeXstsLifelineStatusText.Foreground = Brush("#39FF14");
+            }
+            else if (exitCode == 2)
+            {
+                HomeXstsLifelineStatusText.Text = "Refresh timed out. MCC was left open for inspection.";
+                HomeXstsLifelineStatusText.Foreground = Brush("#FF6A00");
+            }
+            else
+            {
+                HomeXstsLifelineStatusText.Text = alreadyRunning
+                    ? "MCC is already open. Close it, then retry."
+                    : "Token refresh failed. Check the lifeline log for details.";
+                HomeXstsLifelineStatusText.Foreground = Brush(alreadyRunning ? "#FF6A00" : "#FF2D55");
+            }
+
+            process.Dispose();
+            UpdateRejoinFixUi();
+        }
+
         private async void BtnRejoinFix_Click(object sender, RoutedEventArgs e)
         {
             BtnRejoinFix.IsEnabled = false;
@@ -7127,6 +7332,8 @@ try {{
             return new ObsOverlaySnapshot(
                 ShowSessionStats: _obsBrowserOverlaySessionStatsEnabled,
                 ShowNetworkStats: _networkStatsOverlayEnabled,
+                NetworkModern: App.LoadGameOverlayVisualStyle("network") == GameOverlayVisualStyle.Modern,
+                SessionModern: App.LoadGameOverlayVisualStyle("session") == GameOverlayVisualStyle.Modern,
                 ShowCombinedOverlay: _combinedNetworkSessionOverlayEnabled,
                 ShowMatchmakingWait: _matchmakingWaitOverlayEnabled && _smartMatchWaitEstimate is not null,
                 MatchmakingWaitSeconds: _smartMatchWaitEstimate?.WaitSeconds,
@@ -7136,9 +7343,10 @@ try {{
                 MatchmakingSearchScope: _smartMatchWaitEstimate?.HopperName.Contains(
                     "Ranked",
                     StringComparison.OrdinalIgnoreCase) == true
-                        ? "all ranks"
+                        ? "the ranked playlist"
                         : "all gametypes",
                 MatchmakingStartedAtUtc: _smartMatchWaitEstimate?.CapturedAtUtc,
+                MatchmakingSearchRank: _smartMatchWaitEstimate?.SearchRank,
                 MatchmakingExpiresAtUtc: _smartMatchWaitEstimate is null
                     ? null
                     : _smartMatchWaitEstimate.CapturedAtUtc.AddSeconds(_smartMatchWaitEstimate.GiveUpSeconds + 10),
@@ -7187,6 +7395,165 @@ try {{
 
         private void StatsPopulationRefresh_Click(object sender, RoutedEventArgs e) =>
             _ = StatsRefreshMatchmakingPopulationAsync();
+
+        private void InitializePopulationTokenRelay()
+        {
+            PopulationTokenRelaySettings settings = PopulationTokenRelaySettings.Load();
+            _populationRelayUiLoading = true;
+            try
+            {
+                PopulationRelayEndpointTextBox.Text = settings.Endpoint;
+                PopulationRelayKeyPasswordBox.Password = settings.RelayKey;
+                PopulationRelayEnabledCheckBox.IsChecked = settings.Enabled;
+                PopulationRelayStatusLabel.Text = settings.Enabled
+                    ? "Relay is on. Waiting for MCC population authorization."
+                    : "Relay is off. The existing site token is unchanged.";
+            }
+            finally
+            {
+                _populationRelayUiLoading = false;
+            }
+
+        }
+
+        private PopulationTokenRelaySettings ReadPopulationTokenRelaySettings(bool enabled) =>
+            new(
+                enabled,
+                PopulationRelayEndpointTextBox.Text.Trim(),
+                PopulationRelayKeyPasswordBox.Password.Trim());
+
+        private void CancelPendingPopulationRelays()
+        {
+            _populationRelayCancellation.Cancel();
+            _populationRelayCancellation.Dispose();
+            _populationRelayCancellation = new CancellationTokenSource();
+        }
+
+        private void PopulationRelayEnabled_Changed(object sender, RoutedEventArgs e)
+        {
+            if (_populationRelayUiLoading)
+                return;
+
+            CancelPendingPopulationRelays();
+            bool enabled = PopulationRelayEnabledCheckBox.IsChecked == true;
+            try
+            {
+                ReadPopulationTokenRelaySettings(enabled).Save();
+                if (!enabled)
+                {
+                    PopulationRelayStatusLabel.Text = "Relay is off. The existing site token is unchanged.";
+                    return;
+                }
+
+            }
+            catch (Exception ex)
+            {
+                PopulationRelayStatusLabel.Text = $"Could not save relay settings: {ex.Message}";
+            }
+        }
+
+        private void PopulationAuthorizationShow_Click(object sender, RoutedEventArgs e)
+        {
+            PopulationAuthorizationSnapshot? snapshot = _rejoinProxy.GetPopulationAuthorizationSnapshot();
+            if (snapshot is null)
+            {
+                PopulationAuthorizationTextBox.Clear();
+                PopulationAuthorizationTextBox.Visibility = Visibility.Collapsed;
+                PopulationRelayStatusLabel.Text = "No captured MCC authorization is available. Start the proxy and capture one in MCC.";
+                return;
+            }
+
+            PopulationAuthorizationTextBox.Text = snapshot.Authorization;
+            PopulationAuthorizationTextBox.Visibility = Visibility.Visible;
+            PopulationRelayStatusLabel.Text = $"Current authorization shown. Captured {snapshot.CapturedAtUtc.ToLocalTime():g}; expires {snapshot.NotAfterUtc?.ToLocalTime().ToString("g") ?? "unknown"}.";
+        }
+
+        private void PopulationAuthorizationCopy_Click(object sender, RoutedEventArgs e)
+        {
+            PopulationAuthorizationSnapshot? snapshot = _rejoinProxy.GetPopulationAuthorizationSnapshot();
+            if (snapshot is null)
+            {
+                PopulationRelayStatusLabel.Text = "No captured MCC authorization is available to copy.";
+                return;
+            }
+
+            try
+            {
+                Clipboard.SetText(snapshot.Authorization);
+                PopulationRelayStatusLabel.Text = "Current MCC authorization copied to the clipboard.";
+            }
+            catch (Exception ex)
+            {
+                PopulationRelayStatusLabel.Text = $"Could not copy authorization: {ex.Message}";
+            }
+        }
+
+        private async void PopulationRelaySave_Click(object sender, RoutedEventArgs e)
+        {
+            CancelPendingPopulationRelays();
+            bool enabled = PopulationRelayEnabledCheckBox.IsChecked == true;
+            try
+            {
+                ReadPopulationTokenRelaySettings(enabled).Save();
+                if (!enabled)
+                {
+                    PopulationRelayStatusLabel.Text = "Settings saved. Enable the checkbox to upload future authorization.";
+                    return;
+                }
+
+                if (enabled)
+                    await RelayPopulationAuthorizationAsync(force: true);
+            }
+            catch (Exception ex)
+            {
+                PopulationRelayStatusLabel.Text = $"Could not save relay settings: {ex.Message}";
+            }
+        }
+
+        private async Task RelayPopulationAuthorizationAsync(
+            bool force,
+            PopulationAuthorizationSnapshot? capturedSnapshot = null)
+        {
+            var configuration = await Dispatcher.InvokeAsync(() => (
+                Settings: PopulationTokenRelaySettings.Load(),
+                Token: _populationRelayCancellation.Token));
+            PopulationTokenRelaySettings settings = configuration.Settings;
+            CancellationToken cancellationToken = configuration.Token;
+            if (!settings.Enabled)
+                return;
+
+            PopulationAuthorizationSnapshot? snapshot =
+                capturedSnapshot ?? _rejoinProxy.GetPopulationAuthorizationSnapshot();
+            if (snapshot is null)
+            {
+                await Dispatcher.InvokeAsync(() =>
+                    PopulationRelayStatusLabel.Text = "Relay is on. Capture MCC population authorization first.");
+                return;
+            }
+
+            await Dispatcher.InvokeAsync(() =>
+                PopulationRelayStatusLabel.Text = "Sending authorization to website...");
+            PopulationTokenRelayResult result = await _populationTokenRelay.SendAsync(
+                settings,
+                snapshot,
+                force,
+                cancellationToken);
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (cancellationToken.IsCancellationRequested) return;
+                string captureTime = snapshot.CapturedAtUtc.ToLocalTime().ToString("g");
+                string expiry = snapshot.NotAfterUtc?.ToLocalTime().ToString("g") ?? "unknown";
+                string captureSource = capturedSnapshot is null ? "stored authorization" : "new MCC capture";
+                PopulationRelayStatusLabel.Text = result.Success
+                    ? $"{result.Message} ({captureSource}; captured {captureTime}; expires {expiry})."
+                    : result.Message;
+            });
+            RejoinFixDiagnostics.Info(
+                "smartmatch",
+                result.Success
+                    ? $"Population authorization relay succeeded ({(capturedSnapshot is null ? "stored authorization" : "new MCC capture")}; captured_at={snapshot.CapturedAtUtc:O}; not_after={snapshot.NotAfterUtc?.ToString("O") ?? "missing"})."
+                    : $"Population authorization relay did not complete: {result.Message}");
+        }
 
         private void StatsPopulationSelectionChanged(object sender, SelectionChangedEventArgs e)
         {

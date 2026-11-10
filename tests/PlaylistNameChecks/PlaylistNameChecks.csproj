@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../HaloToolbox/PlaylistNameResolver.cs" Link="PlaylistNameResolver.cs"/>
+    <Compile Include="../../HaloToolbox/PlaylistMatchSettings.cs" Link="PlaylistMatchSettings.cs"/>
+    <Compile Include="../../HaloToolbox/PlaylistPlayerSettings.cs" Link="PlaylistPlayerSettings.cs"/>
+  </ItemGroup>
+</Project>

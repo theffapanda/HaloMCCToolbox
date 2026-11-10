@@ -402,3 +402,18 @@ FodyWeavers.xsd
 
 # Local recovery backups
 /checkpoints/recovery-*/
+
+# Private investigations, credentials, checks and non-release builds.
+/.analysis/
+/auth-lab/
+/bluehost-poc/
+/prototypes/
+/test-builds/
+/tools/
+/docs/TOOLBOX_REFERENCE.md
+**/auth-state.json*
+**/population-auth.json*
+**/population-refresh.json*
+**/relay-client.json
+**/population-token-relay.json*
+*.p12
