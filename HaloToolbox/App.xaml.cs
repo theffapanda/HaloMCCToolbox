@@ -12,6 +12,7 @@ namespace HaloToolbox
     public partial class App : Application
     {
         private static bool _isDark = true;
+        private TheaterBackupMonitor? _theaterBackupMonitor;
         private const string SettingsRegistryPath = @"Software\HaloMCCToolbox";
         private const string DefaultMccInstallationPath = @"C:\Program Files (x86)\Steam\steamapps\common\Halo The Master Chief Collection";
 
@@ -424,12 +425,17 @@ namespace HaloToolbox
             mainWindow.Show();
             ShutdownMode = ShutdownMode.OnMainWindowClose;
 
+            _theaterBackupMonitor = new TheaterBackupMonitor(
+                TheaterBackupMonitor.DefaultTemporaryRoot, TheaterBackupMonitor.DefaultBackupRoot);
+            _theaterBackupMonitor.Start();
+
             if (e.Args.Any(argument => argument.Equals("--vpn-connect", StringComparison.OrdinalIgnoreCase)))
                 Dispatcher.InvokeAsync(mainWindow.OpenVpnSectionAndConnectAsync);
         }
 
         protected override void OnExit(ExitEventArgs e)
         {
+            _theaterBackupMonitor?.Dispose();
             RestoreOwnedProxySettings();
             CleanupRetiredOverlayWebViewData();
             base.OnExit(e);

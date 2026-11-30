@@ -692,13 +692,6 @@
                                     <TextBlock Text="FIXES" VerticalAlignment="Center"/>
                                 </StackPanel>
                             </RadioButton>
-                            <RadioButton x:Name="SidebarRelayButton" GroupName="MainNavigation" Tag="Relay"
-                                         Style="{StaticResource SidebarNavButton}" Click="SidebarNavigation_Click">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="↗" Width="22" TextAlignment="Center" VerticalAlignment="Center"/>
-                                    <TextBlock Text="RELAY" VerticalAlignment="Center"/>
-                                </StackPanel>
-                            </RadioButton>
                             <RadioButton x:Name="SidebarLogButton"
                                          GroupName="MainNavigation" Tag="Log"
                                          Visibility="{Binding Visibility, ElementName=LogSection}"
@@ -987,7 +980,7 @@
                                                 Style="{StaticResource PrimaryButton}"
                                                 Width="128"
                                                 Margin="0,7,0,0"
-                                                ToolTip="Launch MCC muted with your existing video settings, then close it after the proxy relays a fresh XSTS token."
+                                                ToolTip="Launch MCC muted with your existing video settings, then close it after the proxy captures a fresh XSTS token."
                                                 Click="HomeXstsLifelineButton_Click"/>
                                     </StackPanel>
                                 </Grid>
@@ -3637,69 +3630,6 @@
                                    HorizontalAlignment="Center"
                                    VerticalAlignment="Center"/>
                     </ContentControl>
-                </TabItem>
-                <!-- RELAY SETTINGS -->
-                <TabItem x:Name="RelaySection" Header="↗  RELAY" Style="{StaticResource DarkTabItem}">
-                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                        <StackPanel Margin="24" MaxWidth="760" HorizontalAlignment="Left">
-                            <TextBlock Text="This sends your MCC population authorization credential to the HTTPS relay URL you configure below. Only use a website you trust. For ismccdead.com, contact theffapanda on Discord."
-                                       TextWrapping="Wrap" FontSize="14" Foreground="{DynamicResource TextBrush}" Margin="0,0,0,18"/>
-                            <StackPanel Margin="0,4,0,2">
-                                    <StackPanel Margin="0,6,0,2">
-                                        <CheckBox x:Name="PopulationRelayEnabledCheckBox"
-                                                  Content="Enable sending MCC population authorization to the configured website"
-                                                  Style="{StaticResource MapCheckBox}"
-                                                  Checked="PopulationRelayEnabled_Changed"
-                                                  Unchecked="PopulationRelayEnabled_Changed"/>
-                                        <TextBlock Text="Turning this off stops future uploads. It does not remove the token already stored by the website."
-                                                   TextWrapping="Wrap" FontFamily="Segoe UI" FontSize="10"
-                                                   Foreground="{DynamicResource MutedBrush}" Margin="0,3,0,6"/>
-                                        <Grid>
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="86"/>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <Grid.RowDefinitions>
-                                                <RowDefinition Height="Auto"/>
-                                                <RowDefinition Height="Auto"/>
-                                            </Grid.RowDefinitions>
-                                            <TextBlock Grid.Row="0" Grid.Column="0" Text="RELAY URL" VerticalAlignment="Center" Margin="0,0,8,5"/>
-                                            <TextBox x:Name="PopulationRelayEndpointTextBox" Grid.Row="0" Grid.Column="1"
-                                                     MinWidth="320" Margin="0,0,6,5" Padding="6,4"
-                                                     ToolTip="https://your-domain.example/mcc/relay.php"/>
-                                            <TextBlock Grid.Row="1" Grid.Column="0" Text="RELAY KEY" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                            <PasswordBox x:Name="PopulationRelayKeyPasswordBox" Grid.Row="1" Grid.Column="1"
-                                                         MinWidth="320" Margin="0,0,6,0" Padding="6,4"/>
-                                            <Button Grid.Row="0" Grid.RowSpan="2" Grid.Column="2" Content="SAVE / SEND NOW"
-                                                    Style="{StaticResource PrimaryButton}" Margin="0"
-                                                    Click="PopulationRelaySave_Click"/>
-                                        </Grid>
-                                        <TextBlock x:Name="PopulationRelayStatusLabel" Text="Relay is off."
-                                                   TextWrapping="Wrap" FontFamily="Consolas" FontSize="9"
-                                                   Foreground="{DynamicResource MutedBrush}" Margin="0,5,0,0"/>
-                                        <TextBlock Text="CAPTURED XSTS AUTHORIZATION"
-                                                   FontFamily="Consolas" FontSize="10" FontWeight="Bold"
-                                                   Foreground="{DynamicResource TextBrush}" Margin="0,18,0,6"/>
-                                        <TextBlock Text="This credential grants access to your Xbox population session. Reveal or copy it only when needed."
-                                                   TextWrapping="Wrap" FontFamily="Segoe UI" FontSize="10"
-                                                   Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,6"/>
-                                        <TextBox x:Name="PopulationAuthorizationTextBox"
-                                                 IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap"
-                                                 VerticalScrollBarVisibility="Auto" MinHeight="72" MaxHeight="150"
-                                                 FontFamily="Consolas" FontSize="10" Visibility="Collapsed"/>
-                                        <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
-                                            <Button Content="SHOW CURRENT AUTH"
-                                                    Style="{StaticResource PrimaryButton}" Margin="0,0,8,0"
-                                                    Click="PopulationAuthorizationShow_Click"/>
-                                            <Button Content="COPY CURRENT AUTH"
-                                                    Style="{StaticResource PrimaryButton}" Margin="0"
-                                                    Click="PopulationAuthorizationCopy_Click"/>
-                                        </StackPanel>
-                                    </StackPanel>
-                            </StackPanel>
-                        </StackPanel>
-                    </ScrollViewer>
                 </TabItem>
                 <TabItem x:Name="AboutSection" Header="ℹ  ABOUT" Style="{StaticResource DarkTabItem}">
                     <ScrollViewer VerticalScrollBarVisibility="Auto"

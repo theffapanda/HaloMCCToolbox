@@ -175,7 +175,7 @@ namespace HaloToolbox
             }
         }
 
-        private static async Task<MatchHistoryPage> FetchPageAsync(
+        internal static async Task<MatchHistoryPage> FetchPageAsync(
             string gamertag,
             string token,
             int page,

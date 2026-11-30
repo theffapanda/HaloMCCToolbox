@@ -185,10 +185,6 @@ namespace HaloToolbox
         private readonly ProxyService _rejoinProxy = new();
         private Process? _xstsLifelineProcess;
         private bool _xstsLifelineBusy;
-        private int _relayNextPopulationAuthorization;
-        private readonly PopulationTokenRelay _populationTokenRelay = new();
-        private CancellationTokenSource _populationRelayCancellation = new();
-        private bool _populationRelayUiLoading;
         private readonly NetworkStatsMonitor _networkStatsMonitor = new();
         private readonly GameServerConnectionMonitor _gameServerConnectionMonitor = new();
         private readonly ObsOverlayServer _obsOverlayServer = new();
@@ -461,12 +457,6 @@ namespace HaloToolbox
             SessionStatsObsOnlyToggle.IsChecked = _sessionStatsObsOnly;
             CombinedNetworkSessionObsOnlyToggle.IsChecked = _combinedNetworkSessionObsOnly;
             StatsRefreshObsOverlayUi();
-            InitializePopulationTokenRelay();
-            _rejoinProxy.PopulationAuthorizationChanged += (_, snapshot) =>
-            {
-                if (Interlocked.Exchange(ref _relayNextPopulationAuthorization, 0) == 1)
-                    _ = RelayPopulationAuthorizationAsync(force: true, snapshot);
-            };
             _rejoinProxy.WinHttpManualSetRequired += (_, command) =>
                 Dispatcher.InvokeAsync(() =>
                 {
@@ -594,9 +584,6 @@ namespace HaloToolbox
                 _gameServerConnectionMonitor.Dispose();
                 _networkStatsMonitor.Dispose();
                 _obsOverlayServer.Dispose();
-                _populationRelayCancellation.Cancel();
-                _populationRelayCancellation.Dispose();
-                _populationTokenRelay.Dispose();
                 _rejoinProxy.Dispose();
                 _matchmakingPopulationTimer.Stop();
                 _statsWaypointTokenTimer.Stop();
@@ -744,7 +731,6 @@ namespace HaloToolbox
                 "Vpn" => VpnSection,
                 "Stats" => StatsSection,
                 "Population" => PopulationSection,
-                "Relay" => RelaySection,
                 "MatchHistory" => MatchHistorySection,
                 "BanChecker" => BanCheckerSection,
                 "Theater" => TheaterSection,
@@ -865,7 +851,6 @@ namespace HaloToolbox
                 : ReferenceEquals(selectedTab, VpnSection) ? SidebarVpnButton
                 : ReferenceEquals(selectedTab, StatsSection) ? SidebarStatsButton
                 : ReferenceEquals(selectedTab, PopulationSection) ? SidebarPopulationButton
-                : ReferenceEquals(selectedTab, RelaySection) ? SidebarRelayButton
                 : ReferenceEquals(selectedTab, MatchHistorySection) ? SidebarMatchHistoryButton
                 : ReferenceEquals(selectedTab, BanCheckerSection) ? SidebarBanCheckerButton
                 : ReferenceEquals(selectedTab, DownpatchSection) ? SidebarDownpatchButton
@@ -5345,7 +5330,6 @@ try {{
 
             try
             {
-                Interlocked.Exchange(ref _relayNextPopulationAuthorization, 1);
                 string scriptPath = ExtractXstsLifelineScript();
                 string windowsPowerShell = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.Windows),
@@ -5405,7 +5389,6 @@ try {{
             }
             catch (Exception ex)
             {
-                Interlocked.Exchange(ref _relayNextPopulationAuthorization, 0);
                 _xstsLifelineBusy = false;
                 _xstsLifelineProcess = null;
                 HomeXstsLifelineStatusText.Text = $"Could not start token refresh: {ex.Message}";
@@ -5440,7 +5423,7 @@ try {{
             }
             else if (line.Contains("Waiting for a fresh XSTS issuance", StringComparison.OrdinalIgnoreCase))
             {
-                HomeXstsLifelineStatusText.Text = "Waiting for the proxy to capture and relay a fresh token...";
+                HomeXstsLifelineStatusText.Text = "Waiting for the proxy to capture a fresh token...";
                 HomeXstsLifelineStatusText.Foreground = Brush("#00C8FF");
             }
             else if (line.Contains("[InputNativeV7]", StringComparison.OrdinalIgnoreCase))
@@ -5464,7 +5447,6 @@ try {{
 
         private void FinishXstsLifeline(Process process)
         {
-            Interlocked.Exchange(ref _relayNextPopulationAuthorization, 0);
             int exitCode;
             try { exitCode = process.ExitCode; }
             catch { exitCode = -1; }
@@ -7395,165 +7377,6 @@ try {{
 
         private void StatsPopulationRefresh_Click(object sender, RoutedEventArgs e) =>
             _ = StatsRefreshMatchmakingPopulationAsync();
-
-        private void InitializePopulationTokenRelay()
-        {
-            PopulationTokenRelaySettings settings = PopulationTokenRelaySettings.Load();
-            _populationRelayUiLoading = true;
-            try
-            {
-                PopulationRelayEndpointTextBox.Text = settings.Endpoint;
-                PopulationRelayKeyPasswordBox.Password = settings.RelayKey;
-                PopulationRelayEnabledCheckBox.IsChecked = settings.Enabled;
-                PopulationRelayStatusLabel.Text = settings.Enabled
-                    ? "Relay is on. Waiting for MCC population authorization."
-                    : "Relay is off. The existing site token is unchanged.";
-            }
-            finally
-            {
-                _populationRelayUiLoading = false;
-            }
-
-        }
-
-        private PopulationTokenRelaySettings ReadPopulationTokenRelaySettings(bool enabled) =>
-            new(
-                enabled,
-                PopulationRelayEndpointTextBox.Text.Trim(),
-                PopulationRelayKeyPasswordBox.Password.Trim());
-
-        private void CancelPendingPopulationRelays()
-        {
-            _populationRelayCancellation.Cancel();
-            _populationRelayCancellation.Dispose();
-            _populationRelayCancellation = new CancellationTokenSource();
-        }
-
-        private void PopulationRelayEnabled_Changed(object sender, RoutedEventArgs e)
-        {
-            if (_populationRelayUiLoading)
-                return;
-
-            CancelPendingPopulationRelays();
-            bool enabled = PopulationRelayEnabledCheckBox.IsChecked == true;
-            try
-            {
-                ReadPopulationTokenRelaySettings(enabled).Save();
-                if (!enabled)
-                {
-                    PopulationRelayStatusLabel.Text = "Relay is off. The existing site token is unchanged.";
-                    return;
-                }
-
-            }
-            catch (Exception ex)
-            {
-                PopulationRelayStatusLabel.Text = $"Could not save relay settings: {ex.Message}";
-            }
-        }
-
-        private void PopulationAuthorizationShow_Click(object sender, RoutedEventArgs e)
-        {
-            PopulationAuthorizationSnapshot? snapshot = _rejoinProxy.GetPopulationAuthorizationSnapshot();
-            if (snapshot is null)
-            {
-                PopulationAuthorizationTextBox.Clear();
-                PopulationAuthorizationTextBox.Visibility = Visibility.Collapsed;
-                PopulationRelayStatusLabel.Text = "No captured MCC authorization is available. Start the proxy and capture one in MCC.";
-                return;
-            }
-
-            PopulationAuthorizationTextBox.Text = snapshot.Authorization;
-            PopulationAuthorizationTextBox.Visibility = Visibility.Visible;
-            PopulationRelayStatusLabel.Text = $"Current authorization shown. Captured {snapshot.CapturedAtUtc.ToLocalTime():g}; expires {snapshot.NotAfterUtc?.ToLocalTime().ToString("g") ?? "unknown"}.";
-        }
-
-        private void PopulationAuthorizationCopy_Click(object sender, RoutedEventArgs e)
-        {
-            PopulationAuthorizationSnapshot? snapshot = _rejoinProxy.GetPopulationAuthorizationSnapshot();
-            if (snapshot is null)
-            {
-                PopulationRelayStatusLabel.Text = "No captured MCC authorization is available to copy.";
-                return;
-            }
-
-            try
-            {
-                Clipboard.SetText(snapshot.Authorization);
-                PopulationRelayStatusLabel.Text = "Current MCC authorization copied to the clipboard.";
-            }
-            catch (Exception ex)
-            {
-                PopulationRelayStatusLabel.Text = $"Could not copy authorization: {ex.Message}";
-            }
-        }
-
-        private async void PopulationRelaySave_Click(object sender, RoutedEventArgs e)
-        {
-            CancelPendingPopulationRelays();
-            bool enabled = PopulationRelayEnabledCheckBox.IsChecked == true;
-            try
-            {
-                ReadPopulationTokenRelaySettings(enabled).Save();
-                if (!enabled)
-                {
-                    PopulationRelayStatusLabel.Text = "Settings saved. Enable the checkbox to upload future authorization.";
-                    return;
-                }
-
-                if (enabled)
-                    await RelayPopulationAuthorizationAsync(force: true);
-            }
-            catch (Exception ex)
-            {
-                PopulationRelayStatusLabel.Text = $"Could not save relay settings: {ex.Message}";
-            }
-        }
-
-        private async Task RelayPopulationAuthorizationAsync(
-            bool force,
-            PopulationAuthorizationSnapshot? capturedSnapshot = null)
-        {
-            var configuration = await Dispatcher.InvokeAsync(() => (
-                Settings: PopulationTokenRelaySettings.Load(),
-                Token: _populationRelayCancellation.Token));
-            PopulationTokenRelaySettings settings = configuration.Settings;
-            CancellationToken cancellationToken = configuration.Token;
-            if (!settings.Enabled)
-                return;
-
-            PopulationAuthorizationSnapshot? snapshot =
-                capturedSnapshot ?? _rejoinProxy.GetPopulationAuthorizationSnapshot();
-            if (snapshot is null)
-            {
-                await Dispatcher.InvokeAsync(() =>
-                    PopulationRelayStatusLabel.Text = "Relay is on. Capture MCC population authorization first.");
-                return;
-            }
-
-            await Dispatcher.InvokeAsync(() =>
-                PopulationRelayStatusLabel.Text = "Sending authorization to website...");
-            PopulationTokenRelayResult result = await _populationTokenRelay.SendAsync(
-                settings,
-                snapshot,
-                force,
-                cancellationToken);
-            await Dispatcher.InvokeAsync(() =>
-            {
-                if (cancellationToken.IsCancellationRequested) return;
-                string captureTime = snapshot.CapturedAtUtc.ToLocalTime().ToString("g");
-                string expiry = snapshot.NotAfterUtc?.ToLocalTime().ToString("g") ?? "unknown";
-                string captureSource = capturedSnapshot is null ? "stored authorization" : "new MCC capture";
-                PopulationRelayStatusLabel.Text = result.Success
-                    ? $"{result.Message} ({captureSource}; captured {captureTime}; expires {expiry})."
-                    : result.Message;
-            });
-            RejoinFixDiagnostics.Info(
-                "smartmatch",
-                result.Success
-                    ? $"Population authorization relay succeeded ({(capturedSnapshot is null ? "stored authorization" : "new MCC capture")}; captured_at={snapshot.CapturedAtUtc:O}; not_after={snapshot.NotAfterUtc?.ToString("O") ?? "missing"})."
-                    : $"Population authorization relay did not complete: {result.Message}");
-        }
 
         private void StatsPopulationSelectionChanged(object sender, SelectionChangedEventArgs e)
         {

@@ -21,16 +21,10 @@ public partial class Theater : UserControl
 {
     // ── Static config ──────────────────────────────────────────────────────────
 
-    private static readonly string LocalLow = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-        "AppData", "LocalLow");
-
     private static readonly string TheaterRoot =
-        Path.Combine(LocalLow, "MCC", "Temporary", "UserContent");
+        Path.Combine(TheaterBackupMonitor.DefaultTemporaryRoot, "UserContent");
 
-    private static readonly string BackupRoot = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "HaloMCCToolbox", "TheaterBackups");
+    private static readonly string BackupRoot = TheaterBackupMonitor.DefaultBackupRoot;
 
     private static readonly string CustomNamesFile = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -139,8 +133,7 @@ public partial class Theater : UserControl
         }).OrderBy(v => v.EffectiveUtc).ToArray();
 
     // Ordered game keys (determines CboGame indices 1-5)
-    private static readonly string[] GameKeys =
-        ["Halo2A", "Halo3", "Halo3ODST", "Halo4", "HaloReach"];
+    private static readonly string[] GameKeys = TheaterBackupMonitor.GameKeys;
 
     private static readonly Dictionary<string, (string DisplayName, Color Accent)> GameInfo = new()
     {
@@ -466,7 +459,7 @@ public partial class Theater : UserControl
 
     private readonly ObservableCollection<TheaterClip> _clips = new();
     private readonly ICollectionView _view;
-    private readonly List<FileSystemWatcher> _watchers = new();
+    private readonly System.Windows.Threading.DispatcherTimer _libraryRefreshTimer = new();
     private DownpatchWorkspaceIndex _downpatchIndex = new();
     private TheaterClip? _externalDownpatchClip;
     private bool _settingExternalDownpatchClip;
@@ -478,6 +471,14 @@ public partial class Theater : UserControl
 
     private string _filterGame   = "";
     private string _filterSearch = "";
+
+    // K/D/A for the toolbox gamertag. Swap the mock for a real source when one exists.
+    private readonly TheaterPlayerStatsService _playerStatsSource = new();
+    private bool _statsRefreshRunning;
+    private DateTime _lastStatsRefresh = DateTime.MinValue;
+    private int _lastStatsRefreshClipCount = -1;
+    private TheaterStatsRefreshResult? _lastStatsResult;
+    private string _playerGamertag = "";
 
     // ── Constructor ────────────────────────────────────────────────────────────
 
@@ -510,6 +511,13 @@ public partial class Theater : UserControl
         LoadDownpatchIndex();
         _downpatchLogWatchTimer.Interval = TimeSpan.FromSeconds(2);
         _downpatchLogWatchTimer.Tick += DownpatchLogWatchTimer_Tick;
+        _libraryRefreshTimer.Interval = TimeSpan.FromSeconds(2);
+        _libraryRefreshTimer.Tick += (_, _) =>
+        {
+            RefreshPlayerStatsIfGamertagChanged();
+            InitialScan(forceRefresh: false);
+            RequestStatsRefresh(force: false);
+        };
         SetMccInstallationPath(App.LoadMccInstallationPath());
         RefreshDownpatchUi();
     }
@@ -537,8 +545,11 @@ public partial class Theater : UserControl
         {
             Directory.CreateDirectory(BackupRoot);
             LoadCustomNames();
+            _playerGamertag = App.LoadPlayerGamertag().Trim();
+            UpdatePlayerStatsLabel();
             InitialScan();
-            InitializeWatchers();
+            RequestStatsRefresh(force: true);
+            _libraryRefreshTimer.Start();
         }
         catch (Exception ex)
         {
@@ -549,8 +560,7 @@ public partial class Theater : UserControl
 
     private void Theater_Unloaded(object sender, RoutedEventArgs e)
     {
-        foreach (var w in _watchers) { w.EnableRaisingEvents = false; w.Dispose(); }
-        _watchers.Clear();
+        _libraryRefreshTimer.Stop();
     }
 
     // ── Custom names persistence ───────────────────────────────────────────────
@@ -585,37 +595,29 @@ public partial class Theater : UserControl
 
     // ── Initial scan ───────────────────────────────────────────────────────────
 
-    private void InitialScan()
+    private void InitialScan(bool forceRefresh = true)
     {
-        _clips.Clear();
-
-        // Pass 1: clips present in source folders
-        foreach (var key in GameKeys)
+        bool changed = false;
+        foreach (var clip in _clips.ToArray())
         {
-            try
+            if (!File.Exists(clip.BackupPath))
             {
-                var sourceFolder = Path.Combine(TheaterRoot, key, "Movie");
-                if (!Directory.Exists(sourceFolder)) continue;
-
-                var backupFolder = Path.Combine(BackupRoot, key);
-                Directory.CreateDirectory(backupFolder);
-
-                foreach (var file in Directory.EnumerateFiles(sourceFolder, "*.mov"))
-                {
-                    try
-                    {
-                        var fi   = new FileInfo(file);
-                        var clip = BuildClip(key, fi, sourcePresent: true);
-                        _clips.Add(clip);
-                        BackupIfNeeded(clip);
-                    }
-                    catch { /* skip unreadable file */ }
-                }
+                _clips.Remove(clip);
+                changed = true;
+                continue;
             }
-            catch { /* skip inaccessible game folder */ }
+            bool present = File.Exists(clip.SourcePath);
+            if (clip.SourcePresent != present)
+            {
+                clip.SourcePresent = present;
+                changed = true;
+            }
         }
 
-        // Pass 2: clips only in backup (source deleted or game not installed)
+        // The app-lifetime monitor publishes completed backups atomically. Never copy
+        // directly from a Movie scan: the file may still be in the middle of a write.
+        // Both autosave .film and Movie .mov use the same canonical backup filename.
+        var existingClips = _clips.ToDictionary(c => CustomNamesKey(c), StringComparer.OrdinalIgnoreCase);
         foreach (var key in GameKeys)
         {
             try
@@ -628,10 +630,17 @@ public partial class Theater : UserControl
                     try
                     {
                         var fi = new FileInfo(file);
-                        if (_clips.Any(c => c.GameKey == key && c.FileName == fi.Name)) continue;
+                        existingClips.TryGetValue($"{key}:{fi.Name}", out var existing);
+                        if (existing is not null && existing.FileSizeBytes == fi.Length) continue;
 
                         var clip = BuildClipFromBackup(key, fi);
-                        _clips.Add(clip);
+                        if (existing is null) _clips.Add(clip);
+                        else
+                        {
+                            clip.IsSelected = existing.IsSelected;
+                            _clips[_clips.IndexOf(existing)] = clip;
+                        }
+                        changed = true;
                     }
                     catch { /* skip unreadable backup file */ }
                 }
@@ -639,6 +648,7 @@ public partial class Theater : UserControl
             catch { /* skip inaccessible backup folder */ }
         }
 
+        if (!changed && !forceRefresh) return;
         ApplySort();
         RebuildByGameMenu();
         UpdateStatus();
@@ -646,31 +656,6 @@ public partial class Theater : UserControl
         if (CboDownpatchClip is not null && CboDownpatchClip.SelectedItem is null && _clips.Count > 0)
             CboDownpatchClip.SelectedItem = _clips.FirstOrDefault(c => c.GameKey == "Halo3") ?? _clips[0];
         RefreshDownpatchUi();
-    }
-
-    private TheaterClip BuildClip(string key, FileInfo fi, bool sourcePresent)
-    {
-        var backupPath = Path.Combine(BackupRoot, key, fi.Name);
-        var (displayName, accent) = GameInfo[key];
-        var filmDate = ReadSavedFilmDate(fi.FullName, fi.LastWriteTime);
-        var clip = new TheaterClip
-        {
-            Game           = displayName,
-            GameKey        = key,
-            FileName       = fi.Name,
-            MapName        = Path.GetFileNameWithoutExtension(fi.Name),
-            MapDisplayName = ResolveMapName(key, fi.Name),
-            FileSizeBytes  = fi.Length,
-            RecordedAt     = filmDate.RecordedAt,
-            RecordedAtSource = filmDate.Source,
-            SourcePath     = fi.FullName,
-            BackupPath     = backupPath,
-            IsBackedUp     = File.Exists(backupPath),
-            SourcePresent  = sourcePresent,
-            GameBrush      = new SolidColorBrush(accent),
-        };
-        ApplyCustomName(clip);
-        return clip;
     }
 
     private TheaterClip BuildClipFromBackup(string key, FileInfo backupFi)
@@ -691,10 +676,11 @@ public partial class Theater : UserControl
             SourcePath     = sourcePath,
             BackupPath     = backupFi.FullName,
             IsBackedUp     = true,
-            SourcePresent  = false,
+            SourcePresent  = File.Exists(sourcePath),
             GameBrush      = new SolidColorBrush(accent),
         };
         ApplyCustomName(clip);
+        ApplyPlayerStats(clip);
         return clip;
     }
 
@@ -704,18 +690,145 @@ public partial class Theater : UserControl
             clip.CustomName = name;
     }
 
-    private static void BackupIfNeeded(TheaterClip clip)
+    /// <summary>Keep the column header aligned with the rows when the list's scrollbar appears/disappears.</summary>
+    private void ClipScroller_ScrollChanged(object sender, ScrollChangedEventArgs e)
     {
-        if (File.Exists(clip.BackupPath)) { clip.IsBackedUp = true; return; }
-        try
-        {
-            File.Copy(clip.SourcePath, clip.BackupPath, overwrite: false);
-            clip.IsBackedUp = true;
-        }
-        catch { /* non-critical; will retry on next scan */ }
+        if (e.ViewportWidthChange == 0 && e.ExtentHeightChange == 0) return;
+        double scrollbar = Math.Max(0, ClipScroller.ActualWidth - ClipScroller.ViewportWidth);
+        ClipHeaderGrid.Margin = new Thickness(0, 0, scrollbar, 0);
     }
 
-    // ── FileSystemWatcher ──────────────────────────────────────────────────────
+    // ── Player K/D/A (driven by the toolbox gamertag) ─────────────────────────
+
+    private void ApplyPlayerStats(TheaterClip clip)
+    {
+        clip.IsMultiplayer = TheaterFilmMode.IsMultiplayer(clip.GameKey, clip.FileName);
+        if (!clip.IsMultiplayer) { clip.PlayerStats = null; return; }
+
+        try { clip.PlayerStats = _playerStatsSource.TryGetStats(clip, _playerGamertag); }
+        catch { clip.PlayerStats = null; }
+
+        if (clip.PlayerStats is null)
+            clip.NoStatsReason =
+                _playerStatsSource.IsNotInFilm(_playerGamertag, CustomNamesKey(clip))
+                    ? "You're not in this film's starting roster (joined in progress, or someone else's film)"
+                : _playerStatsSource.IsSavedByOtherPlayer(_playerGamertag, CustomNamesKey(clip))
+                    ? "Another player saved this film; Reach / Halo 4 / H2A films only carry the saver's full " +
+                      "K/D/A. No carnage report or Waypoint match found for it."
+                : clip.GameKey == "Halo3"
+                    ? "Reading K/D/A from the film…"
+                    : "Couldn't read K/D/A from this film (its map must be installed in the MCC folder set on " +
+                      "Home). No carnage report or Waypoint match found either.";
+    }
+
+    /// <summary>
+    /// The gamertag is edited on the Stats page / first-run setup and saved to the registry.
+    /// Poll it on the library refresh tick so the K/D/A columns follow changes live.
+    /// </summary>
+    private void RefreshPlayerStatsIfGamertagChanged()
+    {
+        string current = App.LoadPlayerGamertag().Trim();
+        if (string.Equals(current, _playerGamertag, StringComparison.Ordinal)) return;
+
+        _playerGamertag = current;
+        ReapplyAllPlayerStats();
+        RequestStatsRefresh(force: true);
+    }
+
+    private void ReapplyAllPlayerStats()
+    {
+        foreach (var clip in _clips)
+            ApplyPlayerStats(clip);
+        UpdatePlayerStatsLabel();
+        ApplySort(); // stat columns may be the active sort
+    }
+
+    /// <summary>
+    /// Match films to real matches in the background. Runs on load, on gamertag change, when new
+    /// films arrive, and periodically: every 2 min while a film from the last 2 hours is still
+    /// unmatched (Waypoint can lag a few minutes behind a match), otherwise every 30 min.
+    /// </summary>
+    private async void RequestStatsRefresh(bool force)
+    {
+        if (_statsRefreshRunning || string.IsNullOrWhiteSpace(_playerGamertag)) return;
+
+        var films = _clips
+            .Where(c => c.IsMultiplayer)
+            .Select(c => new TheaterFilmRef(CustomNamesKey(c), c.GameKey, c.RecordedAt, c.BackupPath))
+            .ToList();
+
+        if (!force)
+        {
+            bool newFilms = films.Count != _lastStatsRefreshClipCount;
+            bool recentUnmatched = _clips.Any(c => c.IsMultiplayer && c.PlayerStats is null &&
+                                                   DateTime.Now - c.RecordedAt < TimeSpan.FromHours(2));
+            var interval = recentUnmatched ? TimeSpan.FromMinutes(2) : TimeSpan.FromMinutes(30);
+            if (!newFilms && DateTime.Now - _lastStatsRefresh < interval) return;
+        }
+
+        _statsRefreshRunning = true;
+        _lastStatsRefresh = DateTime.Now;
+        _lastStatsRefreshClipCount = films.Count;
+        string gamertag = _playerGamertag;
+        try
+        {
+            _lastStatsResult = await Task.Run(() => _playerStatsSource.RefreshAsync(gamertag, films, CancellationToken.None));
+        }
+        catch (Exception ex)
+        {
+            _lastStatsResult = new TheaterStatsRefreshResult(TheaterStatsRefreshStatus.Failed, 0, ex.Message);
+        }
+        finally
+        {
+            _statsRefreshRunning = false;
+        }
+
+        if (gamertag == _playerGamertag)
+            ReapplyAllPlayerStats();
+    }
+
+    private void UpdatePlayerStatsLabel()
+    {
+        if (TxtPlayerStats is null) return;
+
+        var withStats = _clips.Where(c => c.PlayerStats is not null).Select(c => c.PlayerStats!).ToList();
+
+        if (string.IsNullOrWhiteSpace(_playerGamertag))
+        {
+            TxtPlayerStats.Text = "PLAYER: NOT SET";
+            TxtPlayerStats.ToolTip = "Set your gamertag on the Stats page to see K/D/A per film";
+            TxtPlayerTotals.Text = "";
+            return;
+        }
+
+        TxtPlayerStats.Text = $"PLAYER: {_playerGamertag.ToUpperInvariant()}";
+        TxtPlayerStats.ToolTip = "K/D/A is read straight from each theater film (offline, no sign-in). " +
+                                 "Reach / Halo 4 / H2A films carry full stats only for the player who saved them, " +
+                                 "and need the MCC maps installed. Anything left over falls back to MCC's last " +
+                                 "carnage report or Halo Waypoint match history. Results are saved, so each film is read once.";
+
+        // Only non-Halo 3 films ever depend on Waypoint; mention it quietly, never as a banner.
+        bool otherGamesWaiting = _clips.Any(c => c.IsMultiplayer && c.PlayerStats is null && c.GameKey != "Halo3" &&
+                                                 !_playerStatsSource.IsNotInFilm(_playerGamertag, CustomNamesKey(c)));
+        TxtPlayerTotals.ToolTip = !otherGamesWaiting ? null : _lastStatsResult?.Status switch
+        {
+            TheaterStatsRefreshStatus.NoToken or TheaterStatsRefreshStatus.TokenExpired =>
+                "Films the toolbox couldn't read K/D/A from (saved by another player, or map not installed): " +
+                "connect Halo Waypoint on Home to fill them in.",
+            TheaterStatsRefreshStatus.Failed => "Halo Waypoint unavailable: " + _lastStatsResult.Detail,
+            _ => null,
+        };
+
+        TxtPlayerTotals.Text = "";
+        if (withStats.Count > 0)
+        {
+            int k = withStats.Sum(s => s.Kills), d = withStats.Sum(s => s.Deaths), a = withStats.Sum(s => s.Assists);
+            TxtPlayerTotals.Text = $"{withStats.Count} MP FILMS  ●  {k}/{d}/{a}  ●  K/D {k / (double)Math.Max(1, d):0.00}";
+        }
+        TxtPlayerTotals.Foreground = (Brush)FindResource("MutedBrush");
+    }
+
+    // ── Saved film metadata ────────────────────────────────────────────────────
 
     private static SavedFilmDate ReadSavedFilmDate(string path, DateTime fallback)
         => ReadSavedFilmHeader(path, fallback).Date;
@@ -787,69 +900,6 @@ public partial class Theater : UserControl
         }
 
         return new SavedFilmHeader(new SavedFilmDate(fallback, "File modified"), "", "", "", "");
-    }
-
-    private void InitializeWatchers()
-    {
-        foreach (var w in _watchers) { w.EnableRaisingEvents = false; w.Dispose(); }
-        _watchers.Clear();
-
-        foreach (var key in GameKeys)
-        {
-            var folder = Path.Combine(TheaterRoot, key, "Movie");
-            if (!Directory.Exists(folder)) continue;
-
-            var w = new FileSystemWatcher(folder, "*.mov")
-            {
-                NotifyFilter        = NotifyFilters.FileName | NotifyFilters.LastWrite,
-                EnableRaisingEvents = true,
-            };
-            var capturedKey = key;
-            w.Created += (_, e) => OnFileCreated(capturedKey, e.FullPath);
-            w.Deleted += (_, e) => OnFileDeleted(capturedKey, e.Name ?? "");
-            _watchers.Add(w);
-        }
-    }
-
-    private async void OnFileCreated(string gameKey, string fullPath)
-    {
-        await Task.Delay(600); // let MCC finish writing
-
-        await Dispatcher.InvokeAsync(() =>
-        {
-            var fi = new FileInfo(fullPath);
-            if (!fi.Exists) return;
-
-            // DEDUP — if already tracked, this was a restore write; just mark source present
-            var existing = _clips.FirstOrDefault(c => c.GameKey == gameKey && c.FileName == fi.Name);
-            if (existing is not null)
-            {
-                existing.SourcePresent = true;
-                UpdateStatus();
-                return;
-            }
-
-            // Genuinely new clip
-            var clip = BuildClip(gameKey, fi, sourcePresent: true);
-            _clips.Add(clip);
-            BackupIfNeeded(clip);
-            ApplySort();
-            RebuildByGameMenu();
-            UpdateStatus($"New clip: {clip.DisplayName} ({clip.FileSizeStr})");
-        });
-    }
-
-    private void OnFileDeleted(string gameKey, string fileName)
-    {
-        Dispatcher.InvokeAsync(() =>
-        {
-            var clip = _clips.FirstOrDefault(c => c.GameKey == gameKey && c.FileName == fileName);
-            if (clip is not null)
-            {
-                clip.SourcePresent = false;
-                UpdateStatus();
-            }
-        });
     }
 
     // ── Row interaction — click toggles selection, double-click renames ──────────
@@ -1021,8 +1071,8 @@ public partial class Theater : UserControl
 
     /// <summary>
     /// Copies backup files back to MCC source folders.
-    /// FileSystemWatcher.Created fires for each copy; OnFileCreated deduplicates on
-    /// (GameKey, FileName) so no infinite backup loop occurs.
+    /// Restored Movie files retain the canonical backup name, so the monitor and
+    /// library refresh reuse the existing backup and row.
     /// </summary>
     private static TheaterRestoreResult ExecuteRestore(IEnumerable<TheaterClip> clips)
     {
@@ -1323,16 +1373,106 @@ public partial class Theater : UserControl
         return true;
     }
 
+    // ── Sorting (sort combo + clickable column headers) ───────────────────────
+
+    private string _sortKey = "Date";
+    private ListSortDirection _sortDirection = ListSortDirection.Descending;
+    private bool _syncingSortCombo;
+
+    /// <summary>Sort value per column. Null = no value (e.g. no K/D/A) and always sorts last.</summary>
+    private static IComparable? SortValue(TheaterClip c, string key) => key switch
+    {
+        "Game"    => c.Game,
+        "File"    => c.DisplayName,
+        "Kills"   => c.PlayerStats?.Kills,
+        "Deaths"  => c.PlayerStats?.Deaths,
+        "Assists" => c.PlayerStats?.Assists,
+        "Kd"      => c.PlayerStats is { } s ? s.Kills / (double)Math.Max(1, s.Deaths) : null,
+        "Size"    => c.FileSizeBytes,
+        "Src"     => c.SourcePresent,
+        _         => c.RecordedAt,
+    };
+
+    /// <summary>Text columns start A→Z; numbers and dates start highest/newest first.</summary>
+    private static ListSortDirection DefaultDirection(string key)
+        => key is "Game" or "File" ? ListSortDirection.Ascending : ListSortDirection.Descending;
+
+    private sealed class ClipComparer(string key, ListSortDirection direction) : System.Collections.IComparer
+    {
+        public int Compare(object? x, object? y)
+        {
+            if (x is not TheaterClip a || y is not TheaterClip b) return 0;
+            var va = SortValue(a, key);
+            var vb = SortValue(b, key);
+
+            int result;
+            if (va is null && vb is null) result = 0;
+            else if (va is null) return 1;   // blanks last regardless of direction
+            else if (vb is null) return -1;
+            else
+            {
+                result = va is string sa && vb is string sb
+                    ? string.Compare(sa, sb, StringComparison.OrdinalIgnoreCase)
+                    : va.CompareTo(vb);
+                if (direction == ListSortDirection.Descending) result = -result;
+            }
+
+            // Stable tie-break: newest film first.
+            return result != 0 ? result : b.RecordedAt.CompareTo(a.RecordedAt);
+        }
+    }
+
     private void ApplySort()
     {
-        _view.SortDescriptions.Clear();
-        var sort = CboSort?.SelectedIndex switch
+        if (_view is not ListCollectionView lcv) return;
+        lcv.SortDescriptions.Clear();
+        lcv.CustomSort = new ClipComparer(_sortKey, _sortDirection);
+        UpdateSortHeaders();
+    }
+
+    private void SortHeader_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is not TextBlock { Tag: string key }) return;
+
+        _sortDirection = key == _sortKey
+            ? (_sortDirection == ListSortDirection.Ascending ? ListSortDirection.Descending : ListSortDirection.Ascending)
+            : DefaultDirection(key);
+        _sortKey = key;
+
+        SyncSortComboToState();
+        ApplySort();
+        e.Handled = true;
+    }
+
+    /// <summary>Header arrows: ▲ ascending, ▼ descending; active column in the accent colour.</summary>
+    private void UpdateSortHeaders()
+    {
+        if (ClipHeaderGrid is null) return;
+        foreach (var tb in ClipHeaderGrid.Children.OfType<TextBlock>())
         {
-            1 => new SortDescription(nameof(TheaterClip.RecordedAt), ListSortDirection.Ascending),
-            2 => new SortDescription(nameof(TheaterClip.MapDisplayName), ListSortDirection.Ascending),
-            _ => new SortDescription(nameof(TheaterClip.RecordedAt), ListSortDirection.Descending),
+            if (tb.Tag is not string key) continue;
+            string label = (tb.Text ?? "").TrimEnd(' ', '▲', '▼');
+            bool active = key == _sortKey;
+            tb.Text = active ? $"{label} {(_sortDirection == ListSortDirection.Ascending ? "▲" : "▼")}" : label;
+            if (active) tb.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
+            else tb.ClearValue(TextBlock.ForegroundProperty); // back to the style's colour
+        }
+    }
+
+    /// <summary>Keep the SORT dropdown honest: show the matching preset, or blank for a column sort.</summary>
+    private void SyncSortComboToState()
+    {
+        if (CboSort is null) return;
+        int index = (_sortKey, _sortDirection) switch
+        {
+            ("Date", ListSortDirection.Descending) => 0,
+            ("Date", ListSortDirection.Ascending)  => 1,
+            ("File", ListSortDirection.Ascending)  => 2,
+            _ => -1,
         };
-        _view.SortDescriptions.Add(sort);
+        _syncingSortCombo = true;
+        try { CboSort.SelectedIndex = index; }
+        finally { _syncingSortCombo = false; }
     }
 
     private void RebuildByGameMenu()
@@ -1361,14 +1501,14 @@ public partial class Theater : UserControl
     {
         if (TxtStatus is null || TxtEmpty is null) return;
 
-        int watching = _watchers.Count;
         int total    = _clips.Count;
         var last     = _clips.OrderByDescending(c => c.RecordedAt).FirstOrDefault()?.DisplayName ?? "—";
 
-        TxtStatus.Text = $"WATCHING: {watching} FOLDERS  ●  {total} CLIPS  ●  LAST: {last}"
+        TxtStatus.Text = $"MONITORING AUTOSAVE + MOVIE  ●  {total} CLIPS  ●  LAST: {last}"
                        + (extra is not null ? $"  ●  {extra}" : "");
 
         TxtEmpty.Visibility = total == 0 ? Visibility.Visible : Visibility.Collapsed;
+        UpdatePlayerStatsLabel();
     }
 
     // ── UI event handlers ──────────────────────────────────────────────────────
@@ -2538,6 +2678,13 @@ public partial class Theater : UserControl
 
     private void CboSort_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
+        if (_syncingSortCombo || CboSort.SelectedIndex < 0) return;
+        (_sortKey, _sortDirection) = CboSort.SelectedIndex switch
+        {
+            1 => ("Date", ListSortDirection.Ascending),
+            2 => ("File", ListSortDirection.Ascending),
+            _ => ("Date", ListSortDirection.Descending),
+        };
         ApplySort();
     }
 

@@ -67,7 +67,6 @@ public class ProxyService : IDisposable
     public event EventHandler<SmartMatchWaitEstimate>? OnSmartMatchWaitEstimateChanged;
     public event EventHandler? OnSmartMatchWaitCancelled;
     public event EventHandler? BanSpartanTokenChanged;
-    public event EventHandler<PopulationAuthorizationSnapshot>? PopulationAuthorizationChanged;
 
     private readonly object _banSpartanTokenLock = new();
     private readonly object _smartMatchAuthLock = new();
@@ -179,6 +178,12 @@ public class ProxyService : IDisposable
     private BlockedLeaveMatchSnapshot? _blockedLeaveMatchSnapshot;
     private sealed record BlockedLeaveMatchSnapshot(
         long Generation, string Url, string PlayerXuid, string Body, string ETag);
+    // A match leave answered locally is still owed to MPSD: MCC believes it
+    // left and will not send it again while it keeps running. The debt is paid
+    // only after MCC confirms activation of a different match.
+    private OwedMatchLeave? _owedMatchLeave;
+    private sealed record OwedMatchLeave(
+        string Url, string Scid, string TemplateName, string SessionName, string PlayerXuid);
     private sealed record LocalRestoreIdentity(
         long Generation, string Scid, string TemplateName, string SessionName,
         string PlayerXuid, string ConnectionGuid, string SubscriptionId,
@@ -280,14 +285,8 @@ public class ProxyService : IDisposable
                 PersistSmartMatchAuthorization(authorization, reusableHeaders, scid, capturedAtUtc, sourceHost, notAfterUtc);
         }
 
-        if (changed && !string.IsNullOrWhiteSpace(scid))
-        {
-            if (notAfterUtc is not null)
-                RejoinFixDiagnostics.Info("xsts-probe", "Matched XSTS NotAfter to the newly captured population authorization.");
-            PopulationAuthorizationChanged?.Invoke(
-                this,
-                new PopulationAuthorizationSnapshot(authorization, scid, capturedAtUtc, notAfterUtc));
-        }
+        if (changed && !string.IsNullOrWhiteSpace(scid) && notAfterUtc is not null)
+            RejoinFixDiagnostics.Info("xsts-probe", "Matched XSTS NotAfter to the newly captured population authorization.");
     }
 
     private void PersistSmartMatchAuthorization(
@@ -700,6 +699,9 @@ public class ProxyService : IDisposable
             if (result != RejoinExitArmResult.Armed)
                 return result;
             ArmCrashRestoreLocked(target, exit.ExitedAtUtc ?? exit.ObservedAtUtc);
+            // MPSD drops a member roughly 20 seconds after its connection dies.
+            // Hold the seat with a Toolbox-owned connection until MCC is back.
+            StartSeatHoldLocked(_ghostSession ?? target);
             return RejoinExitArmResult.Armed;
         }
     }
@@ -767,6 +769,7 @@ public class ProxyService : IDisposable
         lock (_matchActivationLock)
         {
             CancelGhostSessionSync();
+            ReleaseSeatHoldLocked("restore state was cleared");
             _ghostSessionMode = false;
             _ghostSession = null;
             _ghostSessionSyncSuccess = false;
@@ -905,6 +908,7 @@ public class ProxyService : IDisposable
             InvalidatePendingMatchActivations();
             CancelLocalRestoreIdentityReadiness();
             CancelGhostSessionSync();
+            ReleaseSeatHoldLocked("proxy stopped");
         }
     }
 
@@ -1171,15 +1175,6 @@ public class ProxyService : IDisposable
             }
         }
 
-        // Ghost session interception: intercept MPSD requests during crash recovery
-        if (_ghostSessionMode && _ghostSession is not null && IsRequestForGhostSession(req))
-        {
-            if (HandleGhostSessionRequest(req, e))
-            {
-                return;  // Request intercepted and handled
-            }
-        }
-
         var requestUri = req.RequestUri;
 
         if (string.Equals(req.Method, "GET", StringComparison.OrdinalIgnoreCase) &&
@@ -1303,6 +1298,7 @@ public class ProxyService : IDisposable
                 // preserve that complete session document in the PUT response.
                 // An empty object is not a valid HTTP 200 MPSD session response.
                 RespondToBlockedMatchLeave(e, entry);
+                RecordOwedMatchLeave(_lastMatchSession!);
                 RejoinFixDiagnostics.Info(
                     "restore",
                     $"Blocked match-session leave for {_lastMatchSession!.SessionShort}; preserved authoritative roster membership during crash restore.");
@@ -1355,7 +1351,7 @@ public class ProxyService : IDisposable
 
     /// <summary>Returns true for POST/PUT to known finite matchmaking endpoints.
     /// Captures PUT request bodies to session URLs so we can see what MCC writes
-    /// (e.g., the 23-byte match session touch, squad session properties, etc.).</summary>
+    /// (e.g., the 23-byte leave {"members":{"me":null}}, squad session properties, etc.).</summary>
     private static bool ShouldCaptureRequestBody(Titanium.Web.Proxy.Http.Request req) =>
         (req.Method == "POST" || req.Method == "PUT") &&
         ((req.RequestUri.Host.EndsWith("sessiondirectory.xboxlive.com", StringComparison.OrdinalIgnoreCase) &&
@@ -2703,7 +2699,9 @@ public class ProxyService : IDisposable
                 _gameServerRedirectionActive = false;
             }
 
+            var previousMatchSession = _lastMatchSession;
             _lastMatchSession = info;
+            PayOwedMatchLeaveAfterTransition(previousMatchSession, info, requestHeaders);
             // Arm protection as soon as the authoritative activation is confirmed.
             // Waiting for Process.Exited is too late for a clean MCC shutdown:
             // MCC can send its match leave before the watcher observes the exit.
@@ -3008,7 +3006,7 @@ public class ProxyService : IDisposable
         return "";
     }
 
-    /// <summary>Clears the in-memory match session (called when user clicks CLEAR).</summary>
+    /// <summary>Clears the in-memory match session (restore timeout or account switch).</summary>
     public void ClearSavedMatchSession()
     {
         lock (_matchActivationLock)
@@ -3021,6 +3019,7 @@ public class ProxyService : IDisposable
             _jitHandleDone = false;
             _jitPutDone = false;
             _blockMatchLeave = false;
+            _owedMatchLeave = null;
             _cachedInjectedMatchBody = null;
             _cachedInjectedMatchEtag = "";
             ClearGhostSessionMode();  // Cancels any missing-member response wait.
@@ -3389,8 +3388,8 @@ public class ProxyService : IDisposable
                 // CRITICAL FIX: Do NOT clear _pendingCrashRestore here!
                 // The flag must stay set throughout the rejoin window so that subsequent requests
                 // (like RequestParty, member PUT, etc.) can still be properly intercepted.
-                // It will be cleared by ClearSavedMatchSession() when user clicks CLEAR, or
-                // by a timeout if the rejoin doesn't complete in time.
+                // It is cleared by ClearSavedMatchSession() on the restore timeout or an
+                // account switch, or retired when a different match is confirmed.
                 // _pendingCrashRestore = false;  // ← REMOVED
 
                 e.SetResponseBodyString(injectedBody);
@@ -3849,7 +3848,7 @@ public class ProxyService : IDisposable
             return "XSTS response observed but was not parseable JSON; response content redacted.";
         }
 
-        PopulationAuthorizationSnapshot? updatedSnapshot = null;
+        bool authorizationMatched = false;
         if (tokenFingerprint is not null && notAfterUtc is not null)
         {
             lock (_smartMatchAuthLock)
@@ -3869,23 +3868,16 @@ public class ProxyService : IDisposable
                             _smartMatchAuthCapturedAtUtc,
                             _smartMatchAuthSourceHost,
                             notAfterUtc);
-                        updatedSnapshot = new PopulationAuthorizationSnapshot(
-                            authorization,
-                            _smartMatchServiceConfigId,
-                            _smartMatchAuthCapturedAtUtc,
-                            notAfterUtc);
+                        authorizationMatched = true;
                     }
                 }
             }
         }
 
-        if (updatedSnapshot is not null)
-        {
-            PopulationAuthorizationChanged?.Invoke(this, updatedSnapshot);
+        if (authorizationMatched)
             RejoinFixDiagnostics.Info("xsts-probe", "Matched XSTS NotAfter to the captured population authorization.");
-        }
 
-        return $"XSTS issuance response observed; token_present={tokenPresent}; NotAfter={(notAfterUtc is null ? "missing or invalid" : notAfterUtc.Value.ToString("O", CultureInfo.InvariantCulture))}; authorization_match={(updatedSnapshot is not null ? "yes" : "pending")}";
+        return $"XSTS issuance response observed; token_present={tokenPresent}; NotAfter={(notAfterUtc is null ? "missing or invalid" : notAfterUtc.Value.ToString("O", CultureInfo.InvariantCulture))}; authorization_match={(authorizationMatched ? "yes" : "pending")}";
     }
 
     private static bool TryGetXstsTokenFingerprint(string tokenOrAuthorization, out string fingerprint)
@@ -3969,25 +3961,6 @@ public class ProxyService : IDisposable
         {
             lock (_smartMatchAuthLock)
                 return !string.IsNullOrWhiteSpace(_smartMatchServiceConfigId) && _smartMatchRequestHeaders.ContainsKey("Authorization");
-        }
-    }
-
-    public PopulationAuthorizationSnapshot? GetPopulationAuthorizationSnapshot()
-    {
-        lock (_smartMatchAuthLock)
-        {
-            if (string.IsNullOrWhiteSpace(_smartMatchServiceConfigId) ||
-                !_smartMatchRequestHeaders.TryGetValue("Authorization", out string? authorization) ||
-                string.IsNullOrWhiteSpace(authorization))
-            {
-                return null;
-            }
-
-            return new PopulationAuthorizationSnapshot(
-                authorization,
-                _smartMatchServiceConfigId,
-                _smartMatchAuthCapturedAtUtc,
-                _smartMatchNotAfterUtc);
         }
     }
 
@@ -4215,217 +4188,6 @@ public class ProxyService : IDisposable
     private static bool HasProxyLease(int ownerProcessId) =>
         ToolboxWinInetProxy.LeaseBelongsTo(ownerProcessId) ||
         ToolboxWinHttpProxy.LeaseBelongsTo(ownerProcessId);
-
-    // ── Ghost Session Handling ────────────────────────────────────────────────
-    // When enabled, fake MPSD responses to make MCC think it's still in the
-    // session while we sync with real MPSD in the background.
-
-    /// <summary>
-    /// Check if a request is for the ghosted match session.
-    /// CascadeSquadSession stays service-authoritative during restart.
-    /// </summary>
-    private bool IsRequestForGhostSession(Titanium.Web.Proxy.Http.Request req)
-    {
-        if (_ghostSession is null) return false;
-
-        string url = req.RequestUri.AbsolutePath.ToLowerInvariant();
-        string sessionName = _ghostSession.SessionName.ToLowerInvariant();
-        // Match CascadeMatchmaking with same session name
-        bool isMatchSession = url.Contains("/cascadematchmaking/sessions/", StringComparison.OrdinalIgnoreCase) &&
-                              url.Contains(sessionName, StringComparison.OrdinalIgnoreCase);
-
-        return isMatchSession;
-    }
-
-    /// <summary>
-    /// Handle ghost session requests: return fake responses that make MCC think it's
-    /// still in the saved match session, while real sync happens in the background.
-    /// </summary>
-    private bool HandleGhostSessionRequest(Titanium.Web.Proxy.Http.Request req, SessionEventArgs e)
-    {
-        if (_ghostSession is null) return false;
-
-        string method = (req.Method ?? "").ToUpperInvariant();
-        string url = req.RequestUri?.AbsolutePath ?? "";
-        string sessionName = _ghostSession.SessionName.ToLowerInvariant();
-
-        // Determine if this is the saved match session
-        bool isMatchSession = url.Contains("/cascadematchmaking/sessions/", StringComparison.OrdinalIgnoreCase) &&
-                              url.Contains(sessionName, StringComparison.OrdinalIgnoreCase);
-        bool isSquadSession = false;
-
-        // Match membership PUTs are handled locally during restore. This is
-        // the behavior from the known-working build: forwarding the write
-        // reaches MPSD after removal and returns 403.
-        if (isMatchSession && method == "PUT" && url.Contains("/members/me", StringComparison.OrdinalIgnoreCase))
-        {
-            e.Ok("{}");
-            LogGhostRequest("GHOST[Match-PUT]", req.Url, "204", "Blocked, sync in background");
-            return true;
-        }
-
-        // ── Match Session Interception ────────────────────────────────────
-        // Block destructive writes only; real match reads must pass through.
-        if (isMatchSession)
-        {
-            // GET match session — return fake "you're active"
-            // DELETE /members/me from match session — block leave
-            if (method == "DELETE" && url.Contains("/members/me", StringComparison.OrdinalIgnoreCase))
-            {
-                e.Ok("{}");
-                LogGhostRequest("GHOST[Match-Leave]", req.Url, "204", "Blocked match leave");
-                return true;
-            }
-
-            // PUT /members/me in match session — accept locally (sync in background)
-        }
-
-        // ── Squad Session Interception ────────────────────────────────────
-        // CORRECTED: Fake GETs but LET mutations through to MPSD!
-        // Critical insight: MCC needs to actually UPDATE squad state for rejoin to work
-        // Blocking mutations was TOO aggressive and prevented rejoin prep
-        if (isSquadSession)
-        {
-            // GET squad session — return fake "squad is valid"
-            if (method == "GET" && !url.Contains("/members/"))
-            {
-                string currentGuid = GetCurrentGhostConnectionGuid();
-                string fakeSquadBody = $$"""
-{
-  "contractVersion": 1,
-  "state": "active",
-  "members": {
-    "me": {
-      "gamertag": "Player",
-      "xuid": "{{_playerXuid}}",
-      "active": true,
-      "properties": {
-        "system": {
-          "active": true,
-          "connection": "{{currentGuid}}"
-        }
-      }
-    }
-  }
-}
-""";
-                e.Ok(fakeSquadBody);
-                LogGhostRequest("GHOST[Squad-Get]", req.Url, "200", "Fake squad document");
-                return true;
-            }
-
-            // GET /members/me in squad session
-            if (method == "GET" && url.Contains("/members/me", StringComparison.OrdinalIgnoreCase))
-            {
-                string fakeMemberBody = GenerateFakeMemberDocument();
-                e.Ok(fakeMemberBody);
-                LogGhostRequest("GHOST[Squad-Member]", req.Url, "200", "Fake member (active=true)");
-                return true;
-            }
-
-            // CRITICAL FIX: Let mutations through to real MPSD!
-            // MCC needs to actually modify squad state (PUT /members/me, etc)
-            // for rejoin to work. Don't block or fake - pass through.
-            return false;
-        }
-
-        // ── Match Session (CascadeMatchmaking) Special Handling ──────────────
-        // For match session, block mutations (leave, etc) but let GETs through
-        if (isMatchSession)
-        {
-            // DELETE /members/me from match session — block leave
-            if (method == "DELETE" && url.Contains("/members/me", StringComparison.OrdinalIgnoreCase))
-            {
-                e.Ok("{}");
-                LogGhostRequest("GHOST[Match-Leave]", req.Url, "204", "Blocked match leave");
-                return true;
-            }
-
-            // Let all other match requests through to MPSD
-            // (including GETs and PUTs)
-            return false;
-        }
-
-        // Not a ghost request, let it through
-        return false;
-    }
-
-    /// <summary>Generate a fake session document that makes MCC think it's in an active session.</summary>
-    private string GenerateFakeSessionDocument()
-    {
-        if (_ghostSession is null) return "{}";
-        string currentGuid = GetCurrentGhostConnectionGuid();
-
-        // Real session doc structure (minimal valid response)
-        return $$"""
-{
-  "contractVersion": 1,
-  "sessionRef": {
-    "scid": "{{_ghostSession.Scid}}",
-    "templateName": "{{_ghostSession.TemplateName}}",
-    "name": "{{_ghostSession.SessionName}}"
-  },
-  "state": "active",
-  "createdAt": "2026-03-08T00:00:00Z",
-  "members": {
-    "me": {
-      "gamertag": "Player",
-      "xuid": "{{_playerXuid}}",
-      "roleTypes": [],
-      "properties": {
-        "system": {
-          "active": true,
-          "connection": "{{currentGuid}}",
-          "joinTime": "2026-03-08T00:00:00Z"
-        },
-        "custom": {}
-      }
-    }
-  },
-  "constants": {
-    "system": {
-      "version": 1,
-      "maxMembers": 12
-    }
-  }
-}
-""";
-    }
-
-    /// <summary>Generate a fake member document showing player is active.</summary>
-    private string GenerateFakeMemberDocument()
-    {
-        string currentGuid = GetCurrentGhostConnectionGuid();
-        return $$"""
-{
-  "gamertag": "Player",
-  "xuid": "{{_playerXuid}}",
-  "roleTypes": [],
-  "properties": {
-    "system": {
-      "active": true,
-      "connection": "{{currentGuid}}",
-      "joinTime": "2026-03-08T00:00:00Z"
-    },
-    "custom": {}
-  }
-}
-""";
-    }
-
-    private void LogGhostRequest(string method, string url, string statusCode, string notes)
-    {
-        OnRequestCaptured?.Invoke(this, new ProxyCaptureEntry
-        {
-            Method       = method,
-            Url          = url,
-            Host         = "sessiondirectory.xboxlive.com",
-            Path         = new Uri(url).AbsolutePath,
-            RequestBody  = "GHOST MODE: " + notes,
-            StatusCode   = int.Parse(statusCode),
-            ResponseBody = "[Faked response]",
-        });
-    }
 
     private string GetCurrentGhostConnectionGuid()
     {
@@ -5570,6 +5332,8 @@ public class ProxyService : IDisposable
                 if (putResp.IsSuccessStatusCode)
                 {
                     _ghostSessionSyncSuccess = true;
+                    // The roster now carries MCC's own live connection; ours is no longer needed.
+                    ReleaseSeatHold("MCC's replacement connection is in the roster");
 
                     using var verifyReq = new HttpRequestMessage(HttpMethod.Get, restoreSession.SessionUrl);
                     AddGhostSessionAuthHeaders(verifyReq, currentMpsdRequestHeaders);
@@ -5638,6 +5402,411 @@ public class ProxyService : IDisposable
                 await DelayGhostSyncRetryAsync(attempt, cancellationToken);
             }
         }
+    }
+
+    private static bool IsSameSession(OwedMatchLeave owed, SavedHandleInfo session) =>
+        string.Equals(owed.Scid, session.Scid, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(owed.TemplateName, session.TemplateName, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(owed.SessionName, session.SessionName, StringComparison.OrdinalIgnoreCase);
+
+    private void RecordOwedMatchLeave(SavedHandleInfo match)
+    {
+        lock (_matchActivationLock)
+        {
+            if (_stopRequested || string.IsNullOrWhiteSpace(_playerXuid) ||
+                string.IsNullOrWhiteSpace(match.Scid) || string.IsNullOrWhiteSpace(match.SessionName))
+                return;
+            _owedMatchLeave = new OwedMatchLeave(
+                match.SessionUrl, match.Scid, match.TemplateName, match.SessionName, _playerXuid);
+        }
+    }
+
+    /// <summary>
+    /// Called when a newly confirmed match replaces the saved match. If MCC asked
+    /// to leave the previous match and that leave was answered locally, send it
+    /// to MPSD now so the player is not left listed in a match MCC has abandoned.
+    /// </summary>
+    private void PayOwedMatchLeaveAfterTransition(
+        SavedHandleInfo? previous,
+        SavedHandleInfo current,
+        IReadOnlyDictionary<string, string> activationHeaders)
+    {
+        OwedMatchLeave owed;
+        lock (_matchActivationLock)
+        {
+            if (_owedMatchLeave is null)
+                return;
+            owed = _owedMatchLeave;
+
+            // MCC re-activated the very session it had asked to leave: it is a
+            // member again by its own choice, so nothing is owed.
+            if (IsSameSession(owed, current))
+            {
+                _owedMatchLeave = null;
+                return;
+            }
+
+            _owedMatchLeave = null;
+            if (_stopRequested || previous is null || !IsSameSession(owed, previous) ||
+                string.IsNullOrWhiteSpace(owed.PlayerXuid) ||
+                !string.Equals(owed.PlayerXuid, _playerXuid, StringComparison.Ordinal) ||
+                !string.Equals(owed.PlayerXuid, current.PlayerXuid, StringComparison.Ordinal) ||
+                !activationHeaders.ContainsKey("Authorization"))
+            {
+                RejoinFixDiagnostics.Warn(
+                    "restore",
+                    $"Dropped deferred leave for {owed.SessionName[..Math.Min(13, owed.SessionName.Length)]}…; it no longer matches the previous saved match, player, or authorization.");
+                return;
+            }
+        }
+
+        var headers = new Dictionary<string, string>(activationHeaders, StringComparer.OrdinalIgnoreCase);
+        _ = Task.Run(() => SendOwedMatchLeaveAsync(owed, headers));
+    }
+
+    private async Task SendOwedMatchLeaveAsync(OwedMatchLeave owed, Dictionary<string, string> headers)
+    {
+        const int maxAttempts = 3;
+        string shortName = owed.SessionName[..Math.Min(13, owed.SessionName.Length)] + "…";
+
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            try
+            {
+                lock (_matchActivationLock)
+                {
+                    // Never leave the session that is currently the saved match.
+                    if (_stopRequested ||
+                        !string.Equals(owed.PlayerXuid, _playerXuid, StringComparison.Ordinal) ||
+                        (_lastMatchSession is not null && IsSameSession(owed, _lastMatchSession)))
+                    {
+                        RejoinFixDiagnostics.Warn("restore", $"Cancelled deferred leave for {shortName}; state changed before it was sent.");
+                        return;
+                    }
+                }
+
+                using var client = new HttpClient(new HttpClientHandler { UseProxy = false })
+                {
+                    Timeout = TimeSpan.FromSeconds(10),
+                };
+                using var request = new HttpRequestMessage(HttpMethod.Put, owed.Url);
+                request.Content = new StringContent("{\"members\":{\"me\":null}}", Encoding.UTF8, "application/json");
+                request.Headers.TryAddWithoutValidation("If-Match", "*");
+                AddGhostSessionAuthHeaders(request, headers);
+                using var response = await client.SendAsync(request);
+                int status = (int)response.StatusCode;
+
+                RejoinFixDiagnostics.Info(
+                    "restore",
+                    $"Deferred leave for previous match {shortName} attempt {attempt}/{maxAttempts} returned {status} {response.StatusCode}.");
+                OnRequestCaptured?.Invoke(this, new ProxyCaptureEntry
+                {
+                    Method       = "LEAVE[Deferred]",
+                    Url          = owed.Url,
+                    Host         = "sessiondirectory.xboxlive.com",
+                    Path         = new Uri(owed.Url).AbsolutePath,
+                    RequestBody  = "Sent the match leave MCC requested earlier, after a different match was confirmed",
+                    StatusCode   = status,
+                    ResponseBody = $"attempt {attempt}/{maxAttempts}",
+                });
+
+                bool transient = response.StatusCode is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests ||
+                    status >= 500;
+                if (!transient)
+                    return;
+            }
+            catch (Exception ex)
+            {
+                RejoinFixDiagnostics.Warn("restore", $"Deferred leave for {shortName} attempt {attempt}/{maxAttempts} failed: {ex.Message}");
+            }
+
+            if (attempt < maxAttempts)
+                await Task.Delay(TimeSpan.FromMilliseconds(750 * attempt));
+        }
+    }
+
+    // ── Seat hold ─────────────────────────────────────────────────────────────
+    //
+    // The match session drops a member about 20 seconds after that member's RTA
+    // connection dies, and a dropped member cannot write themselves back (403).
+    // Every recorded rejoin that worked had MCC back inside that window. When MCC
+    // exits, the Toolbox therefore opens its own RTA connection, writes that
+    // connection into the member, and keeps it open until MCC's replacement
+    // connection is synchronized or the limit below expires.
+    private const int SeatHoldMaxSeconds = 120;
+    private const int SeatHoldMaxMatchAgeMinutes = 45;
+    private CancellationTokenSource? _seatHoldCts;
+
+    // Caller holds _matchActivationLock.
+    private void StartSeatHoldLocked(SavedHandleInfo match)
+    {
+        ReleaseSeatHoldLocked("superseded by a newer MCC exit");
+
+        if (_stopRequested)
+            return;
+        if (!match.RequestHeaders.TryGetValue("Authorization", out var authorization) ||
+            string.IsNullOrWhiteSpace(authorization))
+        {
+            RejoinFixDiagnostics.Warn("seat-hold", $"No saved authorization for {match.SessionShort}; cannot hold the seat.");
+            return;
+        }
+
+        double ageMinutes = (DateTime.UtcNow - match.SavedAt.ToUniversalTime()).TotalMinutes;
+        if (ageMinutes > SeatHoldMaxMatchAgeMinutes)
+        {
+            RejoinFixDiagnostics.Info(
+                "seat-hold",
+                $"Saved match {match.SessionShort} is {ageMinutes:F0} minutes old; not holding a seat for it.");
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        _seatHoldCts = cts;
+        var headers = new Dictionary<string, string>(match.RequestHeaders, StringComparer.OrdinalIgnoreCase);
+        _ = Task.Run(() => HoldSeatAsync(match, headers, cts));
+    }
+
+    // Caller holds _matchActivationLock.
+    private void ReleaseSeatHoldLocked(string reason)
+    {
+        var cts = _seatHoldCts;
+        if (cts is null)
+            return;
+
+        _seatHoldCts = null;
+        RejoinFixDiagnostics.Info("seat-hold", $"Releasing seat hold: {reason}.");
+        try { cts.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
+
+    private void ReleaseSeatHold(string reason)
+    {
+        lock (_matchActivationLock)
+            ReleaseSeatHoldLocked(reason);
+    }
+
+    private bool IsSeatHoldCurrent(CancellationTokenSource cts)
+    {
+        lock (_matchActivationLock)
+            return ReferenceEquals(_seatHoldCts, cts) && !_stopRequested;
+    }
+
+    private async Task HoldSeatAsync(
+        SavedHandleInfo match,
+        IReadOnlyDictionary<string, string> headers,
+        CancellationTokenSource cts)
+    {
+        var released = cts.Token;
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(released);
+        limit.CancelAfter(TimeSpan.FromSeconds(SeatHoldMaxSeconds));
+        var token = limit.Token;
+        using var socket = new System.Net.WebSockets.ClientWebSocket();
+
+        try
+        {
+            // Direct, never through our own proxy: stopping the proxy must not be what drops it.
+            socket.Options.Proxy = null;
+            socket.Options.AddSubProtocol("rta.xboxlive.com.V2");
+            socket.Options.SetRequestHeader("Authorization", headers["Authorization"]);
+            await socket.ConnectAsync(new Uri("wss://rta.xboxlive.com/connect"), token);
+
+            byte[] subscribe = Encoding.UTF8.GetBytes("[1,1,\"https://sessiondirectory.xboxlive.com/connections/\"]");
+            await socket.SendAsync(
+                new ArraySegment<byte>(subscribe), System.Net.WebSockets.WebSocketMessageType.Text, true, token);
+
+            string connectionId = await ReceiveSeatHoldConnectionIdAsync(socket, token);
+            if (string.IsNullOrWhiteSpace(connectionId))
+            {
+                RejoinFixDiagnostics.Warn("seat-hold", "Xbox did not return a connection ID; seat is not held.");
+                return;
+            }
+
+            if (!await WriteSeatHoldMemberAsync(match, headers, connectionId, cts, token))
+                return;
+
+            RejoinFixDiagnostics.Info(
+                "seat-hold",
+                $"Holding seat in {match.TemplateName}/{match.SessionShort} with Toolbox connection {connectionId} for up to {SeatHoldMaxSeconds} seconds.");
+            SafeRaiseOnRequestCaptured(new ProxyCaptureEntry
+            {
+                Method = "HOLD[Seat]",
+                Url = match.SessionUrl,
+                Host = "sessiondirectory.xboxlive.com",
+                Path = new Uri(match.SessionUrl).PathAndQuery,
+                StatusCode = 200,
+            });
+
+            // Keep reading so pings are answered and a server-side close is noticed.
+            var buffer = new byte[4096];
+            while (socket.State == System.Net.WebSockets.WebSocketState.Open)
+            {
+                var received = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), token);
+                if (received.MessageType == System.Net.WebSockets.WebSocketMessageType.Close)
+                {
+                    RejoinFixDiagnostics.Warn("seat-hold", "Xbox closed the seat-hold connection; the seat is no longer held.");
+                    break;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (!released.IsCancellationRequested)
+            {
+                RejoinFixDiagnostics.Warn(
+                    "seat-hold",
+                    $"Seat hold reached its {SeatHoldMaxSeconds}-second limit without MCC returning; letting Xbox remove the member.");
+            }
+        }
+        catch (Exception ex)
+        {
+            RejoinFixDiagnostics.Warn("seat-hold", $"Seat hold failed: {ex.GetBaseException().Message}");
+        }
+        finally
+        {
+            try
+            {
+                if (socket.State == System.Net.WebSockets.WebSocketState.Open)
+                {
+                    using var closing = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                    await socket.CloseOutputAsync(
+                        System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "", closing.Token);
+                }
+            }
+            catch { }
+
+            lock (_matchActivationLock)
+            {
+                if (ReferenceEquals(_seatHoldCts, cts))
+                    _seatHoldCts = null;
+            }
+            cts.Dispose();
+        }
+    }
+
+    private void SafeRaiseOnRequestCaptured(ProxyCaptureEntry entry)
+    {
+        try { OnRequestCaptured?.Invoke(this, entry); }
+        catch { }
+    }
+
+    private static async Task<string> ReceiveSeatHoldConnectionIdAsync(
+        System.Net.WebSockets.ClientWebSocket socket,
+        CancellationToken token)
+    {
+        var buffer = new byte[8192];
+        for (int message = 0; message < 5; message++)
+        {
+            using var text = new MemoryStream();
+            System.Net.WebSockets.WebSocketReceiveResult received;
+            do
+            {
+                received = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), token);
+                if (received.MessageType == System.Net.WebSockets.WebSocketMessageType.Close)
+                    return "";
+                text.Write(buffer, 0, received.Count);
+            }
+            while (!received.EndOfMessage);
+
+            // Subscribe reply: [1, <sequence>, <status>, <subscription>, {"ConnectionId":"…"}]
+            try
+            {
+                using var document = JsonDocument.Parse(text.ToArray());
+                var root = document.RootElement;
+                if (root.ValueKind != JsonValueKind.Array || root.GetArrayLength() < 5)
+                    continue;
+                if (root[2].ValueKind == JsonValueKind.Number && root[2].GetInt32() != 0)
+                    return "";
+                if (root[4].ValueKind == JsonValueKind.Object &&
+                    root[4].TryGetProperty("ConnectionId", out var id) &&
+                    id.ValueKind == JsonValueKind.String)
+                {
+                    return id.GetString() ?? "";
+                }
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        return "";
+    }
+
+    private async Task<bool> WriteSeatHoldMemberAsync(
+        SavedHandleInfo match,
+        IReadOnlyDictionary<string, string> headers,
+        string connectionId,
+        CancellationTokenSource cts,
+        CancellationToken token)
+    {
+        const int maxAttempts = 4;
+        string subscriptionId = Guid.NewGuid().ToString().ToUpperInvariant();
+
+        using var client = new HttpClient(new HttpClientHandler
+        {
+            UseProxy = false,
+            AutomaticDecompression = DecompressionMethods.All,
+        })
+        {
+            Timeout = TimeSpan.FromSeconds(10),
+        };
+
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            // Never overwrite MCC's own replacement connection: once the restarted
+            // client has published its identity, the normal sync owns the member.
+            bool stillNeeded;
+            lock (_matchActivationLock)
+            {
+                stillNeeded = ReferenceEquals(_seatHoldCts, cts) && !_stopRequested &&
+                              _pendingCrashRestore && !_ghostSessionGuidUpgraded && !_ghostSessionSyncSuccess;
+            }
+            if (!stillNeeded)
+            {
+                RejoinFixDiagnostics.Info("seat-hold", "Seat hold write skipped; MCC's replacement identity is already present.");
+                return false;
+            }
+
+            using var getRequest = new HttpRequestMessage(HttpMethod.Get, match.SessionUrl);
+            AddGhostSessionAuthHeaders(getRequest, headers);
+            using var getResponse = await client.SendAsync(getRequest, token);
+            string etag = getResponse.Headers.ETag?.Tag ?? "";
+            if (getResponse.StatusCode == HttpStatusCode.NoContent)
+            {
+                RejoinFixDiagnostics.Info("seat-hold", $"Match {match.SessionShort} no longer exists; nothing to hold.");
+                return false;
+            }
+            if (!getResponse.IsSuccessStatusCode || string.IsNullOrEmpty(etag))
+            {
+                RejoinFixDiagnostics.Warn(
+                    "seat-hold",
+                    $"Seat hold read attempt {attempt}/{maxAttempts} returned {(int)getResponse.StatusCode} {getResponse.StatusCode}.");
+                if (!getResponse.IsSuccessStatusCode && !IsTransientGhostSyncStatus(getResponse.StatusCode))
+                    return false;
+                await Task.Delay(TimeSpan.FromMilliseconds(400 * attempt), token);
+                continue;
+            }
+
+            // Party membercount is already in the member and is left untouched.
+            string body = BuildMatchIdentityPutBody(connectionId, subscriptionId, new[] { "everything" }, 0);
+            using var putRequest = new HttpRequestMessage(HttpMethod.Put, match.SessionUrl);
+            putRequest.Content = new StringContent(body, Encoding.UTF8, "application/json");
+            putRequest.Headers.TryAddWithoutValidation("If-Match", etag);
+            AddGhostSessionAuthHeaders(putRequest, headers);
+            using var putResponse = await client.SendAsync(putRequest, token);
+
+            RejoinFixDiagnostics.Info(
+                "seat-hold",
+                $"Seat hold write attempt {attempt}/{maxAttempts} for {match.SessionShort} returned {(int)putResponse.StatusCode} {putResponse.StatusCode}.");
+
+            if (putResponse.IsSuccessStatusCode)
+                return true;
+            if (!IsTransientGhostSyncStatus(putResponse.StatusCode))
+                return false;
+
+            await Task.Delay(TimeSpan.FromMilliseconds(400 * attempt), token);
+        }
+
+        return false;
     }
 
     private static void AddGhostSessionAuthHeaders(

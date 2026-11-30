@@ -188,7 +188,7 @@
                             Style="{StaticResource FlatBtn}"
                             Click="BtnScan_Click"
                             Margin="0,0,6,0"
-                            ToolTip="Re-scan all theater folders and backup any new clips"/>
+                            ToolTip="Refresh the backup library; completed films are backed up automatically"/>
                     <Button x:Name="BtnRestore"
                             Content="RESTORE SELECTED ▾"
                             Style="{StaticResource FlatBtn}"
@@ -220,10 +220,23 @@
                 BorderBrush="{DynamicResource BorderBrush}"
                 BorderThickness="0,0,0,1"
                 Padding="16,5">
-            <TextBlock x:Name="TxtStatus"
-                       FontFamily="Consolas" FontSize="10"
-                       Foreground="{DynamicResource MutedBrush}"
-                       Text="WATCHING: 0 FOLDERS  ●  0 CLIPS"/>
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                    <TextBlock x:Name="TxtPlayerTotals"
+                               FontFamily="Consolas" FontSize="10"
+                               Foreground="{DynamicResource MutedBrush}"
+                               Margin="0,0,10,0"/>
+                    <TextBlock x:Name="TxtPlayerStats"
+                               FontFamily="Consolas" FontSize="10" FontWeight="SemiBold"
+                               Foreground="{DynamicResource AccentBrush}"
+                               Text="PLAYER: NOT SET"/>
+                </StackPanel>
+                <TextBlock x:Name="TxtStatus"
+                           FontFamily="Consolas" FontSize="10"
+                           Foreground="{DynamicResource MutedBrush}"
+                           TextTrimming="CharacterEllipsis"
+                           Text="WATCHING: 0 FOLDERS  ●  0 CLIPS"/>
+            </DockPanel>
         </Border>
 
         <!-- ═══ Row 2: Filter Bar ═══ -->
@@ -292,37 +305,69 @@
                 BorderBrush="{DynamicResource BorderBrush}"
                 BorderThickness="0,0,0,1"
                 Padding="12,5">
-            <Grid>
+            <Grid x:Name="ClipHeaderGrid">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="28"/>   <!-- checkbox   -->
                     <ColumnDefinition Width="140"/>  <!-- game       -->
                     <ColumnDefinition Width="*"/>    <!-- file       -->
+                    <ColumnDefinition Width="46"/>   <!-- kills      -->
+                    <ColumnDefinition Width="46"/>   <!-- deaths     -->
+                    <ColumnDefinition Width="46"/>   <!-- assists    -->
+                    <ColumnDefinition Width="62"/>   <!-- k/d        -->
                     <ColumnDefinition Width="70"/>   <!-- size       -->
                     <ColumnDefinition Width="80"/>   <!-- date       -->
                     <ColumnDefinition Width="34"/>   <!-- src        -->
                 </Grid.ColumnDefinitions>
-                <TextBlock Grid.Column="1" Text="GAME"
-                           FontFamily="Consolas" FontSize="9" FontWeight="Bold"
-                           Foreground="#484F58"/>
-                <TextBlock Grid.Column="2" Text="FILE"
-                           FontFamily="Consolas" FontSize="9" FontWeight="Bold"
-                           Foreground="#484F58"/>
-                <TextBlock Grid.Column="3" Text="SIZE"
-                           FontFamily="Consolas" FontSize="9" FontWeight="Bold"
-                           Foreground="#484F58" HorizontalAlignment="Right"/>
-                <TextBlock Grid.Column="4" Text="DATE"
-                           FontFamily="Consolas" FontSize="9" FontWeight="Bold"
-                           Foreground="#484F58" HorizontalAlignment="Center"/>
-                <TextBlock Grid.Column="5" Text="SRC"
-                           FontFamily="Consolas" FontSize="9" FontWeight="Bold"
-                           Foreground="#484F58" HorizontalAlignment="Center"
-                           ToolTip="✓ = source file present in MCC folder  /  — = backed up only"/>
+                <Grid.Resources>
+                    <!-- Click a header to sort; click again to flip direction. Arrow is added in code. -->
+                    <Style x:Key="SortHeader" TargetType="TextBlock">
+                        <Setter Property="FontFamily" Value="Consolas"/>
+                        <Setter Property="FontSize" Value="9"/>
+                        <Setter Property="FontWeight" Value="Bold"/>
+                        <Setter Property="Foreground" Value="#484F58"/>
+                        <Setter Property="Background" Value="Transparent"/>
+                        <Setter Property="Cursor" Value="Hand"/>
+                        <Setter Property="Padding" Value="2,0"/>
+                        <EventSetter Event="MouseLeftButtonUp" Handler="SortHeader_Click"/>
+                        <Style.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+                            </Trigger>
+                        </Style.Triggers>
+                    </Style>
+                    <Style x:Key="StatSortHeader" TargetType="TextBlock" BasedOn="{StaticResource SortHeader}">
+                        <Setter Property="FontSize" Value="10"/>
+                        <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+                        <Setter Property="HorizontalAlignment" Value="Center"/>
+                    </Style>
+                </Grid.Resources>
+                <TextBlock Grid.Column="1" Text="GAME" Tag="Game" Style="{StaticResource SortHeader}"
+                           HorizontalAlignment="Left"/>
+                <TextBlock Grid.Column="2" Text="FILE" Tag="File" Style="{StaticResource SortHeader}"
+                           HorizontalAlignment="Left"/>
+                <!-- Tinted band groups the stat columns so they read as one block -->
+                <Border Grid.Column="3" Grid.ColumnSpan="4" Background="#14FFFFFF" CornerRadius="3" Margin="0,-3"/>
+                <TextBlock Grid.Column="3" Text="K" Tag="Kills" ToolTip="Kills (your gamertag) · click to sort"
+                           Style="{StaticResource StatSortHeader}"/>
+                <TextBlock Grid.Column="4" Text="D" Tag="Deaths" ToolTip="Deaths (your gamertag) · click to sort"
+                           Style="{StaticResource StatSortHeader}"/>
+                <TextBlock Grid.Column="5" Text="A" Tag="Assists" ToolTip="Assists (your gamertag) · click to sort"
+                           Style="{StaticResource StatSortHeader}"/>
+                <TextBlock Grid.Column="6" Text="K/D" Tag="Kd" ToolTip="Kill/death ratio · click to sort"
+                           Style="{StaticResource StatSortHeader}"/>
+                <TextBlock Grid.Column="7" Text="SIZE" Tag="Size" Style="{StaticResource SortHeader}"
+                           HorizontalAlignment="Right"/>
+                <TextBlock Grid.Column="8" Text="DATE" Tag="Date" Style="{StaticResource SortHeader}"
+                           HorizontalAlignment="Center"/>
+                <TextBlock Grid.Column="9" Text="SRC" Tag="Src" Style="{StaticResource SortHeader}"
+                           HorizontalAlignment="Center"
+                           ToolTip="✓ = source file present in MCC folder  /  — = backed up only · click to sort"/>
             </Grid>
         </Border>
 
         <!-- ═══ Row 4: Clip List ═══ -->
         <Grid Grid.Row="4">
-            <ScrollViewer Style="{StaticResource FlatScrollViewer}"
+            <ScrollViewer x:Name="ClipScroller" Style="{StaticResource FlatScrollViewer}" ScrollChanged="ClipScroller_ScrollChanged"
                           VerticalScrollBarVisibility="Auto">
                 <ItemsControl x:Name="ClipList" Focusable="False">
                     <ItemsControl.ItemTemplate>
@@ -376,6 +421,10 @@
                                         <ColumnDefinition Width="28"/>
                                         <ColumnDefinition Width="140"/>
                                         <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="46"/>
+                                        <ColumnDefinition Width="46"/>
+                                        <ColumnDefinition Width="46"/>
+                                        <ColumnDefinition Width="62"/>
                                         <ColumnDefinition Width="70"/>
                                         <ColumnDefinition Width="80"/>
                                         <ColumnDefinition Width="34"/>
@@ -447,22 +496,50 @@
                                             </TextBox.Style>
                                         </TextBox>
                                     </Grid>
-                                    <!-- Size -->
+                                    <!-- Player K / D / A / K/D -->
+                                    <Border Grid.Column="3" Grid.ColumnSpan="4"
+                                            Background="#14FFFFFF" CornerRadius="3" Margin="0,5"/>
                                     <TextBlock Grid.Column="3"
+                                               Text="{Binding KillsStr}"
+                                               ToolTip="{Binding StatsToolTip}"
+                                               FontSize="13" FontWeight="Bold" Foreground="#F0F6FC"
+                                               VerticalAlignment="Center"
+                                               HorizontalAlignment="Center"/>
+                                    <TextBlock Grid.Column="4"
+                                               Text="{Binding DeathsStr}"
+                                               ToolTip="{Binding StatsToolTip}"
+                                               FontSize="13" FontWeight="SemiBold" Foreground="#D6E2EE"
+                                               VerticalAlignment="Center"
+                                               HorizontalAlignment="Center"/>
+                                    <TextBlock Grid.Column="5"
+                                               Text="{Binding AssistsStr}"
+                                               ToolTip="{Binding StatsToolTip}"
+                                               FontSize="13" Foreground="#A9BCCF"
+                                               VerticalAlignment="Center"
+                                               HorizontalAlignment="Center"/>
+                                    <TextBlock Grid.Column="6"
+                                               Text="{Binding KdStr}"
+                                               ToolTip="{Binding StatsToolTip}"
+                                               Foreground="{Binding KdBrush}"
+                                               FontSize="13" FontWeight="Bold"
+                                               VerticalAlignment="Center"
+                                               HorizontalAlignment="Center"/>
+                                    <!-- Size -->
+                                    <TextBlock Grid.Column="7"
                                                Text="{Binding FileSizeStr}"
                                                FontSize="10"
                                                Foreground="{DynamicResource MutedBrush}"
                                                VerticalAlignment="Center"
                                                HorizontalAlignment="Right"/>
                                     <!-- Date -->
-                                    <TextBlock Grid.Column="4"
+                                    <TextBlock Grid.Column="8"
                                                Text="{Binding DateShort}"
                                                FontSize="10"
                                                Foreground="{DynamicResource MutedBrush}"
                                                VerticalAlignment="Center"
                                                HorizontalAlignment="Center"/>
                                     <!-- Source indicator -->
-                                    <TextBlock Grid.Column="5"
+                                    <TextBlock Grid.Column="9"
                                                Text="{Binding SrcIndicator}"
                                                Foreground="{Binding SrcBrush}"
                                                FontSize="11" FontWeight="Bold"
@@ -476,7 +553,7 @@
             </ScrollViewer>
             <!-- Empty state message -->
             <TextBlock x:Name="TxtEmpty"
-                       Text="No theater clips found.&#10;MCC theater .mov files will appear here automatically when detected."
+                       Text="No theater clips found.&#10;Autosave and Theater films appear here after they finish writing. Keep Toolbox open to back them up."
                        FontFamily="Consolas" FontSize="11"
                        Foreground="{DynamicResource MutedBrush}"
                        HorizontalAlignment="Center"

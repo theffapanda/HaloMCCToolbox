@@ -57,6 +57,19 @@ internal static class ToolboxWinInetProxy
                 key.SetValue("ProxyServer", proxyAddress, RegistryValueKind.String);
                 key.SetValue("ProxyOverride", proxyOverride, RegistryValueKind.String);
                 NotifyWindows();
+
+                // The registry values above are the legacy mirror. Clients that open WinHTTP
+                // in automatic-proxy mode (MCC's Xbox Live calls) follow the connection
+                // settings instead, so the proxy must be set there as well.
+                if (!WinInetConnectionProxy.TryApply(
+                        (lease.ConnectionFlags ?? WinInetConnectionProxy.ProxyTypeDirect) | WinInetConnectionProxy.ProxyTypeProxy,
+                        proxyAddress,
+                        proxyOverride))
+                {
+                    RejoinFixDiagnostics.Warn(
+                        "proxy",
+                        "Windows rejected the connection-level proxy update; MCC Xbox Live traffic may bypass the Toolbox.");
+                }
             }
             catch
             {
@@ -64,6 +77,7 @@ internal static class ToolboxWinInetProxy
                 {
                     RestoreOriginalValues(key, lease);
                     NotifyWindows();
+                    RestoreConnectionProxy(lease);
                 }
                 catch { }
                 DeleteLease();
@@ -101,9 +115,21 @@ internal static class ToolboxWinInetProxy
                     : StaleProxyRecoveryResult.None;
             }
 
+            // No lease, but the connection settings may still point at a dead Toolbox endpoint.
+            bool clearedConnectionProxy = false;
+            foreach (var knownAddress in KnownToolboxProxyAddresses)
+            {
+                if (!IsLoopbackListenerActive(knownAddress))
+                    clearedConnectionProxy |= ClearConnectionProxyIfOurs(knownAddress);
+            }
+
             using var key = Registry.CurrentUser.OpenSubKey(InternetSettingsKey, writable: true);
             if (key is null || ReadProxyEnable(key) != 1)
-                return StaleProxyRecoveryResult.None;
+            {
+                return clearedConnectionProxy
+                    ? StaleProxyRecoveryResult.DisabledLegacyProxy
+                    : StaleProxyRecoveryResult.None;
+            }
 
             var proxyServer = key.GetValue("ProxyServer") as string;
             if (!KnownToolboxProxyAddresses.Contains(proxyServer, StringComparer.OrdinalIgnoreCase) ||
@@ -128,6 +154,21 @@ internal static class ToolboxWinInetProxy
 
     private static WinInetProxyLease CaptureLease(RegistryKey key, string proxyAddress, string proxyOverride)
     {
+        // If the connection already points at our own endpoint (a previous run died
+        // mid-restore), record "direct" as the original so we never restore to ourselves.
+        int? connectionFlags = null;
+        string? connectionServer = null;
+        string? connectionBypass = null;
+        if (WinInetConnectionProxy.TryQuery(out var current))
+        {
+            bool alreadyOurs = string.Equals(current.Server, proxyAddress, StringComparison.OrdinalIgnoreCase);
+            connectionFlags = alreadyOurs
+                ? (current.Flags & ~WinInetConnectionProxy.ProxyTypeProxy) | WinInetConnectionProxy.ProxyTypeDirect
+                : current.Flags;
+            connectionServer = alreadyOurs ? "" : current.Server;
+            connectionBypass = alreadyOurs ? "" : current.Bypass;
+        }
+
         return new WinInetProxyLease(
             Environment.ProcessId,
             proxyAddress,
@@ -138,7 +179,41 @@ internal static class ToolboxWinInetProxy
             HasValue(key, "ProxyServer"),
             key.GetValue("ProxyServer") as string,
             HasValue(key, "ProxyOverride"),
-            key.GetValue("ProxyOverride") as string);
+            key.GetValue("ProxyOverride") as string,
+            connectionFlags,
+            connectionServer,
+            connectionBypass);
+    }
+
+    /// <summary>Puts the connection-level proxy back to what the lease recorded, but only
+    /// while the connection still points at our endpoint.</summary>
+    private static bool RestoreConnectionProxy(WinInetProxyLease lease)
+    {
+        if (!WinInetConnectionProxy.TryQuery(out var current) ||
+            !string.Equals(current.Server, lease.ProxyAddress, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (lease.ConnectionFlags is null)
+            return ClearConnectionProxyIfOurs(lease.ProxyAddress);
+
+        return WinInetConnectionProxy.TryApply(
+            lease.ConnectionFlags.Value,
+            lease.ConnectionProxyServer ?? "",
+            lease.ConnectionProxyBypass ?? "");
+    }
+
+    private static bool ClearConnectionProxyIfOurs(string proxyAddress)
+    {
+        if (!WinInetConnectionProxy.TryQuery(out var current) ||
+            !string.Equals(current.Server, proxyAddress, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        int flags = (current.Flags & ~WinInetConnectionProxy.ProxyTypeProxy) | WinInetConnectionProxy.ProxyTypeDirect;
+        return WinInetConnectionProxy.TryApply(flags, "", "");
     }
 
     private static bool RestoreLease(WinInetProxyLease lease)
@@ -206,10 +281,22 @@ internal static class ToolboxWinInetProxy
             // A different ProxyServer means the user or another application replaced
             // our endpoint. Preserve that newer configuration and retire our lease.
 
-            DeleteLease();
             if (restoredAnyValue)
                 NotifyWindows();
-            return restoredAnyValue;
+
+            // Legacy values first (the logic above compares them against the lease), then
+            // the connection settings that automatic-proxy clients actually follow.
+            bool restoredConnection = RestoreConnectionProxy(lease);
+            if (WinInetConnectionProxy.TryQuery(out var remaining) &&
+                string.Equals(remaining.Server, lease.ProxyAddress, StringComparison.OrdinalIgnoreCase) &&
+                (remaining.Flags & WinInetConnectionProxy.ProxyTypeProxy) != 0)
+            {
+                // Still pointing at us: keep the lease so the watchdog or startup recovery retries.
+                return false;
+            }
+
+            DeleteLease();
+            return restoredAnyValue || restoredConnection;
         }
         catch
         {
@@ -388,5 +475,145 @@ internal static class ToolboxWinInetProxy
         bool ProxyServerExisted,
         string? ProxyServer,
         bool ProxyOverrideExisted,
-        string? ProxyOverride);
+        string? ProxyOverride,
+        int? ConnectionFlags = null,
+        string? ConnectionProxyServer = null,
+        string? ConnectionProxyBypass = null);
+}
+
+/// <summary>
+/// Reads and writes the default connection's proxy through WinINet's documented
+/// per-connection option. Writing only the ProxyEnable/ProxyServer registry values
+/// leaves the connection settings at "direct", and WinHTTP automatic-proxy clients
+/// (MCC's Xbox Live calls) then bypass the Toolbox.
+/// </summary>
+internal static class WinInetConnectionProxy
+{
+    public const int ProxyTypeDirect = 0x1;
+    public const int ProxyTypeProxy = 0x2;
+
+    private const int InternetOptionRefresh = 37;
+    private const int InternetOptionSettingsChanged = 39;
+    private const int InternetOptionPerConnectionOption = 75;
+    private const int PerConnFlags = 1;
+    private const int PerConnProxyServer = 2;
+    private const int PerConnProxyBypass = 3;
+
+    internal readonly record struct Settings(int Flags, string Server, string Bypass);
+
+    public static bool TryQuery(out Settings settings)
+    {
+        settings = default;
+        int optionSize = Marshal.SizeOf<PerConnOption>();
+        IntPtr options = Marshal.AllocHGlobal(optionSize * 3);
+        IntPtr list = Marshal.AllocHGlobal(Marshal.SizeOf<PerConnOptionList>());
+        try
+        {
+            int[] ids = [PerConnFlags, PerConnProxyServer, PerConnProxyBypass];
+            for (int i = 0; i < ids.Length; i++)
+                Marshal.StructureToPtr(new PerConnOption { Option = ids[i] }, options + i * optionSize, false);
+
+            var header = new PerConnOptionList
+            {
+                Size = Marshal.SizeOf<PerConnOptionList>(),
+                OptionCount = ids.Length,
+                Options = options
+            };
+            Marshal.StructureToPtr(header, list, false);
+
+            int length = header.Size;
+            if (!InternetQueryOption(IntPtr.Zero, InternetOptionPerConnectionOption, list, ref length))
+                return false;
+
+            int flags = unchecked((int)(Marshal.PtrToStructure<PerConnOption>(options).Value.ToInt64() & 0xFFFFFFFF));
+            string server = TakeString(Marshal.PtrToStructure<PerConnOption>(options + optionSize).Value);
+            string bypass = TakeString(Marshal.PtrToStructure<PerConnOption>(options + 2 * optionSize).Value);
+            settings = new Settings(flags, server, bypass);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(options);
+            Marshal.FreeHGlobal(list);
+        }
+    }
+
+    public static bool TryApply(int flags, string server, string bypass)
+    {
+        int optionSize = Marshal.SizeOf<PerConnOption>();
+        IntPtr options = Marshal.AllocHGlobal(optionSize * 3);
+        IntPtr list = Marshal.AllocHGlobal(Marshal.SizeOf<PerConnOptionList>());
+        IntPtr serverText = Marshal.StringToHGlobalUni(server ?? "");
+        IntPtr bypassText = Marshal.StringToHGlobalUni(bypass ?? "");
+        try
+        {
+            Marshal.StructureToPtr(new PerConnOption { Option = PerConnFlags, Value = new IntPtr(flags) }, options, false);
+            Marshal.StructureToPtr(new PerConnOption { Option = PerConnProxyServer, Value = serverText }, options + optionSize, false);
+            Marshal.StructureToPtr(new PerConnOption { Option = PerConnProxyBypass, Value = bypassText }, options + 2 * optionSize, false);
+
+            var header = new PerConnOptionList
+            {
+                Size = Marshal.SizeOf<PerConnOptionList>(),
+                OptionCount = 3,
+                Options = options
+            };
+            Marshal.StructureToPtr(header, list, false);
+
+            bool applied = InternetSetOption(IntPtr.Zero, InternetOptionPerConnectionOption, list, header.Size);
+            InternetSetOption(IntPtr.Zero, InternetOptionSettingsChanged, IntPtr.Zero, 0);
+            InternetSetOption(IntPtr.Zero, InternetOptionRefresh, IntPtr.Zero, 0);
+            return applied;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(options);
+            Marshal.FreeHGlobal(list);
+            Marshal.FreeHGlobal(serverText);
+            Marshal.FreeHGlobal(bypassText);
+        }
+    }
+
+    private static string TakeString(IntPtr value)
+    {
+        if (value == IntPtr.Zero)
+            return "";
+
+        string text = Marshal.PtrToStringUni(value) ?? "";
+        GlobalFree(value);
+        return text;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PerConnOption
+    {
+        public int Option;
+        public IntPtr Value;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PerConnOptionList
+    {
+        public int Size;
+        public IntPtr Connection;
+        public int OptionCount;
+        public int OptionError;
+        public IntPtr Options;
+    }
+
+    [DllImport("wininet.dll", EntryPoint = "InternetSetOptionW", SetLastError = true)]
+    private static extern bool InternetSetOption(IntPtr internetHandle, int option, IntPtr buffer, int bufferLength);
+
+    [DllImport("wininet.dll", EntryPoint = "InternetQueryOptionW", SetLastError = true)]
+    private static extern bool InternetQueryOption(IntPtr internetHandle, int option, IntPtr buffer, ref int bufferLength);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GlobalFree(IntPtr handle);
 }

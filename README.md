@@ -117,7 +117,9 @@ Ban Checker scans up to 15 gamertags or Xbox User IDs at once. It uses authoriza
 |:---:|:---:|
 | ![Theater backup library with the new vertical menu](screenshots/current/theater.png) | ![Theater Downpatch Recovery with the new vertical menu](screenshots/current/theater_downpatch.png) |
 
-The Theater workspace watches MCC's film folders and keeps a local backup library for **Halo 2: Anniversary, Halo 3, Halo 3: ODST, Halo 4, and Halo: Reach**.
+The Toolbox monitors MCC's autosave and Movie folders and keeps a local backup library for **Halo 2: Anniversary, Halo 3, Halo 3: ODST, Halo 4, and Halo: Reach**. Monitoring runs whenever Toolbox is open, even before visiting Theater in MCC or the Toolbox.
+
+Completed autosave `.film` files are backed up after their size and modification time stay unchanged for at least five seconds, their completion marker is present, and MCC releases its write handle. In-progress `.temp` recordings are ignored. The autosave and later Movie file share one backup and library entry, so opening MCC Theater does not create a duplicate. Backups become visible only after copying finishes; the original autosave is left in place.
 
 - Search and sort films, assign friendly names, and see whether the original MCC copy still exists.
 - Restore selected films, every film, or all films for one game.

@@ -298,6 +298,66 @@ public class TheaterClip : INotifyPropertyChanged
         ? new SolidColorBrush(Color.FromRgb(0x3F, 0xB9, 0x50))
         : new SolidColorBrush(Color.FromRgb(0x48, 0x4F, 0x58));
 
+    // ── Player stats (Kills / Deaths / Assists for the toolbox gamertag) ──────
+    private TheaterClipPlayerStats? _playerStats;
+
+    /// <summary>Stats for the configured gamertag in this film; null when unknown or not in the match.</summary>
+    public TheaterClipPlayerStats? PlayerStats
+    {
+        get => _playerStats;
+        set
+        {
+            _playerStats = value;
+            Notify(nameof(PlayerStats));
+            Notify(nameof(KillsStr));
+            Notify(nameof(DeathsStr));
+            Notify(nameof(AssistsStr));
+            Notify(nameof(KdStr));
+            Notify(nameof(KdBrush));
+            Notify(nameof(StatsToolTip));
+        }
+    }
+
+    public string KillsStr   => _playerStats?.Kills.ToString()   ?? "—";
+    public string DeathsStr  => _playerStats?.Deaths.ToString()  ?? "—";
+    public string AssistsStr => _playerStats?.Assists.ToString() ?? "—";
+
+    public string KdStr => _playerStats is null
+        ? "—"
+        : (_playerStats.Kills / (double)Math.Max(1, _playerStats.Deaths)).ToString("0.00");
+
+    public SolidColorBrush KdBrush => _playerStats is null
+        ? new SolidColorBrush(Color.FromRgb(0x48, 0x4F, 0x58))
+        : _playerStats.Kills >= _playerStats.Deaths
+            ? new SolidColorBrush(Color.FromRgb(0x56, 0xD3, 0x64))   // brighter green for contrast on dark rows
+            : new SolidColorBrush(Color.FromRgb(0xFF, 0x6B, 0x6B)); // brighter red
+
+    private bool _isMultiplayer = true;
+
+    /// <summary>False for campaign / firefight films; K/D/A is only shown for multiplayer.</summary>
+    public bool IsMultiplayer
+    {
+        get => _isMultiplayer;
+        set { _isMultiplayer = value; Notify(nameof(IsMultiplayer)); Notify(nameof(StatsToolTip)); }
+    }
+
+    private string _noStatsReason = "K/D/A not read for this film yet";
+
+    /// <summary>Shown in the tooltip when <see cref="PlayerStats"/> is null.</summary>
+    public string NoStatsReason
+    {
+        get => _noStatsReason;
+        set { _noStatsReason = value; Notify(nameof(NoStatsReason)); Notify(nameof(StatsToolTip)); }
+    }
+
+    public string StatsToolTip => !_isMultiplayer
+        ? "K/D/A is only tracked for multiplayer films"
+        : _playerStats is null
+        ? _noStatsReason
+        : $"{_playerStats.Gamertag}: {_playerStats.Kills} kills, {_playerStats.Deaths} deaths, {_playerStats.Assists} assists"
+          + $"  ·  from {_playerStats.Source}"
+          + (_playerStats.MatchFinished ? "" : "  ·  film ends before the final scoreboard");
+
     // ── Notifying properties ───────────────────────────────────────────────────
     public bool IsSelected
     {
