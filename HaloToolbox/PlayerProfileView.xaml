@@ -1,0 +1,191 @@
+<UserControl x:Class="HaloToolbox.PlayerProfileView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Background="{DynamicResource BgBrush}"
+             Foreground="{DynamicResource TextBrush}"
+             FontFamily="Consolas">
+    <UserControl.Resources>
+        <BooleanToVisibilityConverter x:Key="BoolToVis"/>
+        <Style x:Key="StatLabel" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="10"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+        </Style>
+        <Style x:Key="StatValue" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="20"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="Margin" Value="0,4"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+        </Style>
+        <Style x:Key="StatCard" TargetType="Border">
+            <Setter Property="Background" Value="{DynamicResource PanelBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="3"/>
+            <Setter Property="Padding" Value="12,9"/>
+            <Setter Property="Margin" Value="0,0,8,0"/>
+        </Style>
+    </UserControl.Resources>
+    <Grid Margin="20,14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <StackPanel>
+            <TextBlock Text="PLAYER PROFILE" FontSize="16" FontWeight="Bold"/>
+            <TextBlock Text="Look up a player's MCC record and playlist ranks by name."
+                       Margin="0,6,0,12" FontSize="10" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap"/>
+        </StackPanel>
+
+        <DockPanel Grid.Row="1">
+            <Button x:Name="PullButton" DockPanel.Dock="Right" Content="PULL PROFILE" IsEnabled="False"
+                    Style="{StaticResource PrimaryButton}" Padding="14,7" Margin="10,0,0,0" Click="Pull_Click"/>
+            <TextBox x:Name="TargetBox" MaxLength="32" Padding="9,7" FontSize="13"
+                     Background="{DynamicResource SurfaceBrush}" Foreground="{DynamicResource TextBrush}"
+                     BorderBrush="{DynamicResource BorderBrush}" CaretBrush="{DynamicResource TextBrush}"
+                     AutomationProperties.Name="Gamertag or XUID" ToolTip="Gamertag or XUID"
+                     TextChanged="TargetBox_TextChanged" KeyDown="TargetBox_KeyDown"/>
+        </DockPanel>
+
+        <TextBlock x:Name="StatusText" Grid.Row="2" Text="Enter a gamertag or XUID." Margin="0,9,0,12"
+                   FontSize="11" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap"/>
+
+        <Grid x:Name="ProfilePanel" Grid.Row="3" Visibility="Collapsed">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+            <DockPanel Margin="0,0,0,10">
+                <Button DockPanel.Dock="Right" Content="COPY REPORT" Style="{StaticResource PrimaryButton}"
+                        Padding="10,5" VerticalAlignment="Center" Click="Copy_Click"/>
+                <StackPanel>
+                    <TextBlock x:Name="NameText" FontSize="18" FontWeight="Bold"
+                               Foreground="{DynamicResource AccentBrush}" TextTrimming="CharacterEllipsis"/>
+                    <TextBlock x:Name="XuidText" Style="{StaticResource StatLabel}" Margin="0,3,0,0"/>
+                </StackPanel>
+            </DockPanel>
+            <UniformGrid Grid.Row="1" Columns="4" Margin="0,0,-8,12">
+                <Border Style="{StaticResource StatCard}">
+                    <StackPanel>
+                        <TextBlock Text="OVERALL SKILL RANK" Style="{StaticResource StatLabel}"/>
+                        <TextBlock x:Name="SkillText" Style="{StaticResource StatValue}"/>
+                        <TextBlock Text="As reported by Waypoint" Style="{StaticResource StatLabel}"/>
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource StatCard}">
+                    <StackPanel>
+                        <TextBlock Text="K/D" Style="{StaticResource StatLabel}"/>
+                        <TextBlock x:Name="KdText" Style="{StaticResource StatValue}"/>
+                        <TextBlock x:Name="KdDetailText" Style="{StaticResource StatLabel}"/>
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource StatCard}">
+                    <StackPanel>
+                        <TextBlock Text="WIN RATE" Style="{StaticResource StatLabel}"/>
+                        <TextBlock x:Name="WinText" Style="{StaticResource StatValue}"/>
+                        <TextBlock x:Name="WinDetailText" Style="{StaticResource StatLabel}"/>
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource StatCard}">
+                    <StackPanel>
+                        <TextBlock Text="TIME PLAYED" Style="{StaticResource StatLabel}"/>
+                        <TextBlock x:Name="TimeText" Style="{StaticResource StatValue}"/>
+                        <TextBlock x:Name="TimeDetailText" Style="{StaticResource StatLabel}"/>
+                    </StackPanel>
+                </Border>
+            </UniformGrid>
+            <DataGrid x:Name="RanksGrid" Grid.Row="2" AutoGenerateColumns="False" IsReadOnly="True"
+                      CanUserAddRows="False" HeadersVisibility="Column" GridLinesVisibility="Horizontal"
+                      HorizontalScrollBarVisibility="Disabled" MinRowHeight="26"
+                      SelectionMode="Single" RowDetailsVisibilityMode="VisibleWhenSelected"
+                      VirtualizingPanel.ScrollUnit="Pixel"
+                      Background="{DynamicResource SurfaceBrush}" Foreground="{DynamicResource TextBrush}"
+                      BorderBrush="{DynamicResource BorderBrush}" RowBackground="Transparent"
+                      HorizontalGridLinesBrush="{DynamicResource BorderBrush}">
+                <DataGrid.Resources>
+                    <Style TargetType="ScrollBar" BasedOn="{StaticResource FlatScrollBar}"/>
+                </DataGrid.Resources>
+                <DataGrid.ColumnHeaderStyle>
+                    <Style TargetType="DataGridColumnHeader">
+                        <Setter Property="Background" Value="{DynamicResource PanelBrush}"/>
+                        <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+                        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
+                        <Setter Property="BorderThickness" Value="0,0,0,1"/>
+                        <Setter Property="Padding" Value="4,6"/>
+                        <Setter Property="FontSize" Value="10"/>
+                    </Style>
+                </DataGrid.ColumnHeaderStyle>
+                <DataGrid.RowStyle>
+                    <Style TargetType="DataGridRow">
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding IsMismatch}" Value="True">
+                                <Setter Property="Foreground" Value="{DynamicResource OrangeBrush}"/>
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </DataGrid.RowStyle>
+                <DataGrid.CellStyle>
+                    <Style TargetType="DataGridCell">
+                        <Setter Property="BorderThickness" Value="0"/>
+                        <Setter Property="Padding" Value="4,5"/>
+                        <Style.Triggers>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter Property="Background" Value="{DynamicResource ComboSelectedBrush}"/>
+                                <Setter Property="Foreground" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=DataGridRow}}"/>
+                            </Trigger>
+                        </Style.Triggers>
+                    </Style>
+                </DataGrid.CellStyle>
+                <DataGrid.RowDetailsTemplate>
+                    <DataTemplate>
+                        <Border Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                                BorderThickness="1" Padding="12,10" TextElement.Foreground="{DynamicResource TextBrush}">
+                            <StackPanel>
+                                <StackPanel Visibility="{Binding HasCopies, Converter={StaticResource BoolToVis}}">
+                                    <TextBlock Text="RECORDS FOUND" FontSize="10" FontWeight="Bold"
+                                               Foreground="{DynamicResource AccentBrush}"/>
+                                    <ItemsControl ItemsSource="{Binding Copies}" Margin="0,8,0,0" Focusable="False">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Grid Margin="0,0,0,7">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="90"/>
+                                                        <ColumnDefinition Width="2*"/>
+                                                        <ColumnDefinition Width="70"/>
+                                                        <ColumnDefinition Width="3*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock x:Name="KindText" Text="{Binding Kind}" Foreground="{DynamicResource GreenBrush}"/>
+                                                    <TextBlock Grid.Column="1" Text="{Binding StatName}" TextWrapping="Wrap" Margin="0,0,10,0"/>
+                                                    <TextBlock Grid.Column="2" Text="{Binding RankText}" FontWeight="Bold" TextWrapping="Wrap"/>
+                                                    <TextBlock Grid.Column="3" Text="{Binding Fields}" TextWrapping="Wrap"
+                                                               Foreground="{DynamicResource MutedBrush}"/>
+                                                </Grid>
+                                                <DataTemplate.Triggers>
+                                                    <DataTrigger Binding="{Binding Kind}" Value="ALTERED">
+                                                        <Setter TargetName="KindText" Property="Foreground" Value="{DynamicResource OrangeBrush}"/>
+                                                    </DataTrigger>
+                                                </DataTemplate.Triggers>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                    <TextBlock Text="{Binding CopiesSummary}" FontSize="10" TextWrapping="Wrap"
+                                               Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,10"/>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+                    </DataTemplate>
+                </DataGrid.RowDetailsTemplate>
+                <DataGrid.Columns>
+                    <DataGridTextColumn Header="PLAYLIST" Binding="{Binding Playlist}" Width="2*"/>
+                    <DataGridTextColumn Header="RANK" Binding="{Binding RankText}" Width="80"/>
+                    <DataGridTextColumn Header="ALTERED-NAME RANK" Binding="{Binding AlteredText}" Width="2*"/>
+                    <DataGridTextColumn Header="LEVEL LOCK CHECK" Binding="{Binding OutcomeText}" Width="1.6*"/>
+                </DataGrid.Columns>
+            </DataGrid>
+        </Grid>
+    </Grid>
+</UserControl>

@@ -371,6 +371,7 @@
                                     <CheckBox x:Name="ShowHomeSection" Content="Dashboard" IsChecked="True" IsEnabled="False" Margin="0,3"/>
                                     <CheckBox x:Name="ShowMapsSection" Content="Halo 3 Maps" Tag="Maps" Margin="0,3" Click="SectionVisibility_Click"/>
                                     <CheckBox x:Name="ShowH3ModsSection" Content="Mods" Tag="H3Mods" Margin="0,3" Click="SectionVisibility_Click"/>
+                                    <CheckBox x:Name="ShowMultiQueueSection" Content="Multi Queue" Tag="MultiQueue" Margin="0,3" Click="SectionVisibility_Click"/>
                                     <CheckBox x:Name="ShowPlaylistsSection" Content="Playlist Info" Tag="Playlists" Margin="0,3" Click="SectionVisibility_Click"/>
                                     <CheckBox x:Name="ShowVpnSection" Content="MCC VPN" Tag="Vpn" Margin="0,3" Click="SectionVisibility_Click"/>
                                     <CheckBox x:Name="ShowOverlaysSection" Content="Overlays" Tag="Overlays" Margin="0,3" Click="SectionVisibility_Click"/>
@@ -378,6 +379,7 @@
                                     <CheckBox x:Name="ShowStatsSection" Content="Stats" Tag="Stats" Margin="0,3" Click="SectionVisibility_Click"/>
                                     <CheckBox x:Name="ShowPopulationSection" Content="Population" Tag="Population" Margin="0,3" Click="SectionVisibility_Click"/>
                                     <CheckBox x:Name="ShowMatchHistorySection" Content="Match History" Tag="MatchHistory" Margin="0,3" Click="SectionVisibility_Click"/>
+                                    <CheckBox x:Name="ShowPlayerProfileSection" Content="Player Profile" Tag="PlayerProfile" Margin="0,3" Click="SectionVisibility_Click"/>
                                     <CheckBox x:Name="ShowBanCheckerSection" Content="Ban Checker" Tag="BanChecker" Margin="0,3" Click="SectionVisibility_Click"/>
                                     <CheckBox x:Name="ShowTheaterSection" Content="Theater" Tag="Theater" Margin="0,3" Click="SectionVisibility_Click"/>
                                     <CheckBox x:Name="ShowDownpatchSection" Content="Downpatching" Tag="Downpatch" Margin="0,3" Click="SectionVisibility_Click"/>
@@ -573,6 +575,16 @@
                                     <TextBlock Text="MODS" VerticalAlignment="Center"/>
                                 </StackPanel>
                             </RadioButton>
+                            <RadioButton x:Name="SidebarMultiQueueButton"
+                                         GroupName="MainNavigation" Tag="MultiQueue"
+                                         Visibility="{Binding Visibility, ElementName=MultiQueueSection}"
+                                         Style="{StaticResource SidebarNavButton}"
+                                         Click="SidebarNavigation_Click">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="⧉" Width="22" TextAlignment="Center" VerticalAlignment="Center"/>
+                                    <TextBlock Text="MULTI QUEUE" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </RadioButton>
                             <RadioButton x:Name="SidebarPlaylistsButton"
                                          GroupName="MainNavigation" Tag="Playlists"
                                          Visibility="{Binding Visibility, ElementName=PlaylistsSection}"
@@ -643,6 +655,16 @@
                                 <StackPanel Orientation="Horizontal">
                                     <TextBlock Text="▦" Width="22" TextAlignment="Center" VerticalAlignment="Center"/>
                                     <TextBlock Text="MATCH HISTORY" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </RadioButton>
+                            <RadioButton x:Name="SidebarPlayerProfileButton"
+                                         GroupName="MainNavigation" Tag="PlayerProfile"
+                                         Visibility="{Binding Visibility, ElementName=PlayerProfileSection}"
+                                         Style="{StaticResource SidebarNavButton}"
+                                         Click="SidebarNavigation_Click">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#x25C9;" Width="22" TextAlignment="Center" VerticalAlignment="Center"/>
+                                    <TextBlock Text="PLAYER PROFILE" VerticalAlignment="Center"/>
                                 </StackPanel>
                             </RadioButton>
                             <RadioButton x:Name="SidebarBanCheckerButton"
@@ -728,13 +750,28 @@
                                            FontFamily="Consolas" FontSize="12" FontWeight="Bold"
                                            Foreground="{DynamicResource AccentBrush}"
                                            Margin="0,0,0,8"/>
+                                <Grid x:Name="UpdateRow" Margin="0,5" MinHeight="20" Visibility="Collapsed">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                    <TextBlock Text="UPDATE" FontFamily="Consolas" FontSize="11" FontWeight="SemiBold"
+                                               Foreground="#8499AC" VerticalAlignment="Center"/>
+                                    <TextBlock x:Name="UpdateRowVersion" Grid.Column="1" FontFamily="Consolas" FontSize="9" FontWeight="Bold"
+                                               Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center" Margin="3,0,4,0"/>
+                                    <Button x:Name="UpdateRestartButton" Grid.Column="2" Content="RESTART" Width="56"
+                                            Style="{StaticResource SidebarStatusActionButton}"
+                                            ToolTipService.ShowOnDisabled="True" Click="RestartForUpdate_Click"/>
+                                </Grid>
                                 <Grid Margin="0,5" MinHeight="20">
-                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                                     <TextBlock Text="MCC" FontFamily="Consolas" FontSize="11" FontWeight="SemiBold"
                                                Foreground="#8499AC" VerticalAlignment="Center"/>
                                     <TextBlock x:Name="HomeMccStatus" Grid.Column="1" Text="CHECKING"
                                                FontFamily="Consolas" FontSize="11" FontWeight="Bold"
                                                Foreground="#71869A" VerticalAlignment="Center"/>
+                                    <Button x:Name="MccLaunchButton" Grid.Column="2" Content="LAUNCH" Width="50" Margin="6,0,0,0"
+                                            Visibility="Collapsed"
+                                            Style="{StaticResource SidebarStatusActionButton}"
+                                            ToolTip="Launch Halo: The Master Chief Collection"
+                                            Click="MccLaunch_Click"/>
                                 </Grid>
                                 <Grid Margin="0,5" MinHeight="20">
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -1662,6 +1699,22 @@
                                                       Checked="MatchmakingWaitObsOnlyToggle_Checked"
                                                       Unchecked="MatchmakingWaitObsOnlyToggle_Unchecked"/>
                                         </Grid>
+                                        <CheckBox x:Name="ChkLobbyScoutOverlay"
+                                                  Content="LOBBY SCOUT (ROW TAKEOVER)"
+                                                  ToolTip="While players join a matchmaking lobby, repaint the game's player boxes with each player's squad, best server, K/D and MMR. Use Move Overlays to line it up with the boxes."
+                                                  Style="{StaticResource MapCheckBox}"
+                                                  FontSize="10"
+                                                  Margin="0,6,0,0"
+                                                  Checked="ChkLobbyScoutOverlay_Checked"
+                                                  Unchecked="ChkLobbyScoutOverlay_Unchecked"/>
+                                        <CheckBox x:Name="ChkMultiQueueOverlay"
+                                                  Content="MULTI QUEUE"
+                                                  ToolTip="While Multi Queue is searching, show every search over MCC, and a large countdown when a match is found and you have to switch. With this off, only the sound tells you."
+                                                  Style="{StaticResource MapCheckBox}"
+                                                  FontSize="10"
+                                                  Margin="0,6,0,0"
+                                                  Checked="ChkMultiQueueOverlay_Changed"
+                                                  Unchecked="ChkMultiQueueOverlay_Changed"/>
                                         <Grid Margin="0,6,0,0">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="Auto"/>
@@ -1920,6 +1973,32 @@
                                         </StackPanel>
                                     </Border>
                                 </UniformGrid>
+
+                                <Border x:Name="MultiQueuePreviewCard" Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="3" Padding="11" Margin="0,12,0,0">
+                                    <StackPanel>
+                                        <Grid Margin="0,0,0,7">
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                            <TextBlock Text="MULTI QUEUE" FontFamily="Consolas" FontSize="9" FontWeight="Bold" Foreground="{DynamicResource AccentBrush}"/>
+                                            <TextBlock x:Name="MultiQueuePreviewStateText" Grid.Column="1" Text="ON" FontFamily="Consolas" FontSize="8" FontWeight="Bold" Foreground="{DynamicResource MutedBrush}"/>
+                                        </Grid>
+                                        <UniformGrid Columns="2">
+                                            <Border Background="#E6101A24" BorderBrush="#506A7E" BorderThickness="2" CornerRadius="4" Padding="10" Margin="0,0,6,0">
+                                                <StackPanel VerticalAlignment="Center">
+                                                    <TextBlock Text="● Social 4v4  SEARCHING" FontFamily="Consolas" FontSize="12" FontWeight="Bold" Foreground="LimeGreen" HorizontalAlignment="Center"/>
+                                                    <TextBlock Text="● Social 8v8  SEARCHING" FontFamily="Consolas" FontSize="12" FontWeight="Bold" Foreground="LimeGreen" HorizontalAlignment="Center" Margin="0,5,0,0"/>
+                                                </StackPanel>
+                                            </Border>
+                                            <Border Background="#E6101A24" BorderBrush="#FFD14A" BorderThickness="2" CornerRadius="4" Padding="10" Margin="6,0,0,0">
+                                                <StackPanel VerticalAlignment="Center">
+                                                    <TextBlock Text="MATCH FOUND   9" FontFamily="Consolas" FontSize="18" FontWeight="Bold" Foreground="#FFD14A" HorizontalAlignment="Center"/>
+                                                    <TextBlock Text="Cancel, then search this NOW:" FontFamily="Consolas" FontSize="9" FontWeight="Bold" Foreground="#E7F5FF" HorizontalAlignment="Center" Margin="0,3,0,0"/>
+                                                    <TextBlock Text="Social 8v8" FontFamily="Consolas" FontSize="15" FontWeight="Bold" Foreground="#FFD14A" HorizontalAlignment="Center" Margin="0,3,0,0"/>
+                                                    <TextBlock Text="Halo 3 Slayer" FontFamily="Consolas" FontSize="12" FontWeight="Bold" Foreground="#E7F5FF" HorizontalAlignment="Center" Margin="0,3,0,0"/>
+                                                </StackPanel>
+                                            </Border>
+                                        </UniformGrid>
+                                    </StackPanel>
+                                </Border>
                             </StackPanel>
                         </Border>
 
@@ -3585,6 +3664,10 @@
                 </TabItem>
 
                 <!-- ═══ BAN CHECKER ═══ -->
+                <TabItem x:Name="PlayerProfileSection" Header="&#x25C9;  PLAYER PROFILE" Style="{StaticResource DarkTabItem}">
+                    <ContentControl x:Name="PlayerProfileHost"/>
+                </TabItem>
+
                 <TabItem x:Name="BanCheckerSection" Header="🔨  BAN CHECKER" Style="{StaticResource DarkTabItem}">
                     <ContentControl x:Name="BanCheckerHost">
                         <TextBlock Text="Ban Checker loads when this tab is opened."
@@ -3611,6 +3694,9 @@
                     <ContentControl x:Name="DownpatchHost"/>
                 </TabItem>
 
+                <TabItem x:Name="MultiQueueSection" Header="⧉  MULTI QUEUE" Style="{StaticResource DarkTabItem}">
+                    <ContentControl x:Name="MultiQueueHost"/>
+                </TabItem>
                 <TabItem x:Name="PlaylistsSection" Header="🗂  PLAYLIST INFO" Style="{StaticResource DarkTabItem}">
                     <ContentControl x:Name="PlaylistsHost">
                         <TextBlock Text="Playlists load when this tab is opened."
@@ -3639,11 +3725,33 @@
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="2.2*"/>
                             <ColumnDefinition Width="1.2*"/>
                         </Grid.ColumnDefinitions>
+
+                        <Border Grid.Row="2" Grid.ColumnSpan="2" Margin="0,16,0,0" Padding="20" CornerRadius="3"
+                                Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1">
+                            <DockPanel>
+                                <StackPanel DockPanel.Dock="Right" VerticalAlignment="Center" Margin="16,0,0,0">
+                                    <Button x:Name="CheckForUpdatesButton" Content="CHECK NOW" Padding="12,6"
+                                            Style="{StaticResource PrimaryButton}" Click="CheckForUpdates_Click"/>
+                                    <Button x:Name="AboutRestartButton" Content="RESTART NOW" Padding="12,6" Visibility="Collapsed"
+                                            Style="{StaticResource PrimaryButton}"
+                                            ToolTipService.ShowOnDisabled="True" Click="RestartForUpdate_Click"/>
+                                </StackPanel>
+                                <StackPanel>
+                                    <TextBlock Text="UPDATES" FontFamily="Consolas" FontSize="10" Foreground="{DynamicResource AccentBrush}" Margin="0,0,0,10"/>
+                                    <TextBlock x:Name="UpdateVersionText" FontFamily="Consolas" FontSize="12" Foreground="{DynamicResource TextBrush}"/>
+                                    <TextBlock x:Name="UpdateStatusText" FontFamily="Consolas" FontSize="11" TextWrapping="Wrap"
+                                               Foreground="{DynamicResource MutedBrush}" Margin="0,6,0,0"/>
+                                    <CheckBox x:Name="AutomaticUpdatesBox" Content="Update automatically" Margin="0,10,0,0"
+                                              Style="{StaticResource MapCheckBox}" Click="AutomaticUpdates_Click"/>
+                                </StackPanel>
+                            </DockPanel>
+                        </Border>
 
                         <StackPanel Grid.Row="0"
                                     Grid.ColumnSpan="2"

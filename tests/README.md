@@ -39,3 +39,15 @@ dotnet run --project tests/TheaterStatsChecks
 ```
 
 Verifies that Halo 3 K/D/A is decoded straight from the film (a synthetic film built bit by bit: statborg updates frozen at the final scoreboard, player actions and other queue items skipped, corrupt films rejected rather than guessed, gamertags missing from the roster marked not-in-film). It also decodes a synthetic Halo 4 film to check that Reach / Halo 4 / H2A kill, death and assist incidents are counted for the player who saved the film, that resent incidents are ignored and that a film without its map table is left for the fallbacks. It also verifies how other films are matched to real match stats without touching MCC, the toolbox settings, or Halo Waypoint: carnage-report timing (start = write time − seconds played) and Halo 3 game filtering, back-to-back Waypoint matches with `datePlayed` read as either match start or match end, game-title filtering, the 3-minute tolerance, expired-token handling, and that saved stats survive a restart without another fetch. With a newer runtime, set `DOTNET_ROLL_FORWARD=Major`.
+
+# Player profile checks
+
+```powershell
+dotnet run --project tests/PlayerProfileChecks
+```
+
+Uses simulated Halo Waypoint replies, with no network access or real authorization. Verifies that lookups only send GET requests to Waypoint, missing ranks are not shown as rank 1, and altered stat names are flagged only when they return a different rank above 1. With a newer runtime, set `DOTNET_ROLL_FORWARD=Major`.
+
+Updates (finding, downloading, installing and undoing one, with a pretend GitHub): `dotnet run --project tests/UpdaterChecks`
+
+Multi Queue (with a pretend Xbox and MCC): `dotnet run --project tests/DualQueueChecks`

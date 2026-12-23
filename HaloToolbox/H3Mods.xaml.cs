@@ -335,7 +335,7 @@ public partial class H3Mods : UserControl, IDisposable
 
     private void BtnManualAttach_Click(object sender, RoutedEventArgs e)
     {
-        var process = H3MemorySession.FindMccProcess();
+        var process = H3MemorySession.FindMccProcess(TimeSpan.Zero);
         if (process is null)
         {
             TxtFooter.Text = "Manual attach failed: MCC process was not found.";

@@ -177,6 +177,13 @@
                            Foreground="{DynamicResource AccentBrush}"
                            VerticalAlignment="Center"/>
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
+                    <Button x:Name="BtnUndo"
+                            Content="↶ UNDO"
+                            Style="{StaticResource FlatBtn}"
+                            Click="BtnUndo_Click"
+                            IsEnabled="False"
+                            Margin="0,0,6,0"
+                            ToolTip="Nothing to undo"/>
                     <Button x:Name="BtnOpenFolder"
                             Content="OPEN FOLDER"
                             Style="{StaticResource FlatBtn}"

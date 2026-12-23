@@ -560,22 +560,9 @@ public partial class Vpn : UserControl, IDisposable
 
     private void LaunchMcc()
     {
-        string root = App.LoadMccInstallationPath();
-        string launcher = Path.Combine(root, "mcclauncher.exe");
-        if (!File.Exists(launcher))
-        {
-            TxtActionStatus.Text = "Tunnel connected. MCC launcher was not found at the saved installation path.";
-            return;
-        }
-        try
-        {
-            Process.Start(new ProcessStartInfo { FileName = launcher, WorkingDirectory = root, UseShellExecute = true });
-            TxtActionStatus.Text = "Tunnel connected. MCC launched.";
-        }
-        catch (Exception ex)
-        {
-            TxtActionStatus.Text = $"Tunnel connected, but MCC could not launch: {ex.Message}";
-        }
+        TxtActionStatus.Text = MccLauncher.Launch(App.LoadMccInstallationPath()) is { } problem
+            ? $"Tunnel connected. {problem}"
+            : "Tunnel connected. MCC launched.";
     }
 
     private void SaveSettings(bool allowTemporaryPassword = false)
@@ -713,16 +700,17 @@ public partial class Vpn : UserControl, IDisposable
 
     private void RefreshMccProcessState()
     {
-        bool running = new[] { "MCC-Win64-Shipping", "MCCWinStore-Win64-Shipping", "mcclauncher" }
-            .Any(name =>
-            {
-                Process[] processes = Process.GetProcessesByName(name);
-                bool found = processes.Length > 0;
-                foreach (Process process in processes) process.Dispose();
-                return found;
-            });
+        // The game itself comes from the shared cache; only the launcher needs its own lookup.
+        bool running = MccProcessTracker.IsRunning() || IsProcessRunning("mcclauncher");
         TxtMccProcess.Text = running ? "MCC process detected" : "Waiting for game";
         TxtMccProcess.Foreground = (Brush)FindResource(running ? "GreenBrush" : "MutedBrush");
+    }
+
+    private static bool IsProcessRunning(string name)
+    {
+        Process[] processes = Process.GetProcessesByName(name);
+        foreach (Process process in processes) process.Dispose();
+        return processes.Length > 0;
     }
 
     private void ShowError(string message)

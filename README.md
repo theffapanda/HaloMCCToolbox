@@ -84,6 +84,7 @@ The MCC Data Proxy is controlled from Home. Overlays and Firewall Fix each have 
 - **Rejoin Recovery** is a core service that preserves matchmaking and session connection context for experimental crash recovery and diagnostics.
 - **Steam-only firewall controls** offer separate Campaign and Matchmaking modes plus automatic matchmaking behavior. They are hidden for Microsoft Store installations.
 - **Network Stats**, **Matchmaking Wait Estimate**, **Session Stats**, and the compact **Combined Network / Session** overlay can be player-visible or OBS-only. The original individual overlays remain available.
+- **Multi Queue** shows every running search over MCC, and a countdown when a match is found and you have to switch. It is on by default and player-visible only.
 - Overlay windows can be repositioned and retain their layout.
 
 ### Stats

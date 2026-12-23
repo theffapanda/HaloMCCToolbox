@@ -915,7 +915,11 @@ internal sealed record ObsOverlaySnapshot(
     double OverlayWidthRatio,
     double OverlayHeightRatio,
     IReadOnlyDictionary<string, ObsOverlayPlacement> OverlayPlacements,
-    double? MatchmakingSearchRank = null)
+    double? MatchmakingSearchRank = null,
+    bool ShowLobbyScout = false,
+    IReadOnlyList<ObsLobbyPlayer>? LobbyPlayers = null,
+    bool LobbyGameConnected = false,
+    int LobbySearchId = 0)
 {
     public static ObsOverlaySnapshot Empty { get; } = new(
         ShowSessionStats: true,
@@ -966,6 +970,16 @@ internal sealed record ObsOverlaySnapshot(
         OverlayHeightRatio: 170.0 / 1080.0,
         OverlayPlacements: new Dictionary<string, ObsOverlayPlacement>());
 }
+
+internal sealed record ObsLobbyPlayer(
+    string Xuid,
+    string Gamertag,
+    string SquadLabel,
+    string BestServer,
+    string Kd,
+    string SkillPercentile,
+    bool IsMe,
+    bool IsHomeServer);
 
 internal sealed record ObsOverlayPlacement(
     double LeftRatio,

@@ -48,9 +48,10 @@ internal sealed class H3MemorySession : IDisposable
     public bool HasHalo3Module => _modules.ContainsKey("halo3.dll");
     public bool IsCameraCaptureHookInstalled => _cameraHookSite != 0 && _cameraHookAllocation != 0;
 
-    public static Process? FindMccProcess()
+    /// <summary>Latest MCC process from the shared cache; pass TimeSpan.Zero for a fresh scan (button clicks).</summary>
+    public static Process? FindMccProcess(TimeSpan? maxAge = null)
     {
-        return MccProcessLocator.GetLatestRuntimeProcess(App.LoadMccInstallationPath());
+        return MccProcessTracker.OpenLatestProcess(maxAge);
     }
 
     public static bool IsEasyAntiCheatLikelyLoaded(Process process)

@@ -123,6 +123,72 @@ namespace HaloToolbox
             catch { }
         }
 
+        public static bool LoadLobbyScoutOverlayEnabled()
+        {
+            try
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(SettingsRegistryPath);
+                return (key?.GetValue("LobbyScoutOverlay") as string) == "Enabled";
+            }
+            catch { return false; }
+        }
+
+        public static void SaveLobbyScoutOverlayEnabled(bool enabled)
+        {
+            try
+            {
+                using var key = Registry.CurrentUser.CreateSubKey(SettingsRegistryPath);
+                key.SetValue("LobbyScoutOverlay", enabled ? "Enabled" : "Disabled");
+            }
+            catch { }
+        }
+
+        // On unless turned off: without it only a sound says that a match is waiting.
+        public static bool LoadMultiQueueOverlayEnabled()
+        {
+            try
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(SettingsRegistryPath);
+                return (key?.GetValue("MultiQueueOverlay") as string) != "Disabled";
+            }
+            catch { return true; }
+        }
+
+        public static void SaveMultiQueueOverlayEnabled(bool enabled)
+        {
+            try
+            {
+                using var key = Registry.CurrentUser.CreateSubKey(SettingsRegistryPath);
+                key.SetValue("MultiQueueOverlay", enabled ? "Enabled" : "Disabled");
+            }
+            catch { }
+        }
+
+        public static Point? LoadMultiQueueOverlayPosition()
+        {
+            try
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(SettingsRegistryPath);
+                return key is not null &&
+                       ReadDoubleRegistryValue(key, "MultiQueueOverlayX") is { } x && double.IsFinite(x) &&
+                       ReadDoubleRegistryValue(key, "MultiQueueOverlayY") is { } y && double.IsFinite(y)
+                    ? new Point(x, y)
+                    : null;
+            }
+            catch { return null; }
+        }
+
+        public static void SaveMultiQueueOverlayPosition(Point position)
+        {
+            try
+            {
+                using var key = Registry.CurrentUser.CreateSubKey(SettingsRegistryPath);
+                key.SetValue("MultiQueueOverlayX", position.X.ToString(CultureInfo.InvariantCulture), RegistryValueKind.String);
+                key.SetValue("MultiQueueOverlayY", position.Y.ToString(CultureInfo.InvariantCulture), RegistryValueKind.String);
+            }
+            catch { }
+        }
+
         public static bool LoadCombinedNetworkSessionOverlayEnabled()
         {
             try
@@ -366,6 +432,25 @@ namespace HaloToolbox
                 return;
             }
 
+            if (Updater.InstallerFor(e.Args, Environment.ProcessPath!) is { } install)
+            {
+                ShutdownMode = ShutdownMode.OnExplicitShutdown;
+                _ = InstallUpdateAndShutdownAsync(install);
+                return;
+            }
+            try
+            {
+                if (new UpdateStore(Updater.DefaultFolder).StartedBadly(Environment.ProcessPath!, path => Process.Start(path)))
+                {
+                    Shutdown();
+                    return;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+            {
+                RejoinFixDiagnostics.Warn("update", $"Could not check the last update: {ex.Message}");
+            }
+
             var staleProxyRecovery = ToolboxWinInetProxy.RecoverStaleProxy();
             if (staleProxyRecovery is StaleProxyRecoveryResult.RestoredSavedSettings or StaleProxyRecoveryResult.DisabledLegacyProxy)
             {
@@ -424,6 +509,9 @@ namespace HaloToolbox
             MainWindow = mainWindow;
             mainWindow.Show();
             ShutdownMode = ShutdownMode.OnMainWindowClose;
+            bool signingOut = false;
+            SessionEnding += (_, _) => signingOut = true;
+            Exit += (_, _) => { if (!signingOut) mainWindow.InstallUpdateAfterClosing(); };
 
             _theaterBackupMonitor = new TheaterBackupMonitor(
                 TheaterBackupMonitor.DefaultTemporaryRoot, TheaterBackupMonitor.DefaultBackupRoot);
@@ -439,6 +527,13 @@ namespace HaloToolbox
             RestoreOwnedProxySettings();
             CleanupRetiredOverlayWebViewData();
             base.OnExit(e);
+        }
+
+        private async Task InstallUpdateAndShutdownAsync(Func<string> install)
+        {
+            try { RejoinFixDiagnostics.Info("update", await Task.Run(install)); }
+            catch (Exception ex) { RejoinFixDiagnostics.Warn("update", $"The update failed: {ex.Message}"); }
+            finally { Shutdown(); }
         }
 
         private async Task RunProxyWatchdogAndShutdownAsync(int ownerProcessId)
@@ -545,6 +640,7 @@ namespace HaloToolbox
                 key.SetValue("MccInstallationPath", MccInstallationResolver.NormalizeRoot(path));
             }
             catch { }
+            MccProcessTracker.InvalidateInstallation();
         }
 
         public static bool HasSavedMccInstallationPath()

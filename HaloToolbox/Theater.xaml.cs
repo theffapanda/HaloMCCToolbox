@@ -520,6 +520,7 @@ public partial class Theater : UserControl
         };
         SetMccInstallationPath(App.LoadMccInstallationPath());
         RefreshDownpatchUi();
+        InitUndo();
     }
 
     public void ShowDownpatchPage(bool downpatch)
@@ -544,6 +545,7 @@ public partial class Theater : UserControl
         try
         {
             Directory.CreateDirectory(BackupRoot);
+            PurgeOldUndoFiles();
             LoadCustomNames();
             _playerGamertag = App.LoadPlayerGamertag().Trim();
             UpdatePlayerStatsLabel();
@@ -959,6 +961,7 @@ public partial class Theater : UserControl
     private void CommitRename(TheaterClip clip, string text)
     {
         if (!clip.IsRenaming) return; // guard against double-commit
+        var previousName = clip.CustomName;
         clip.CustomName = NormalizeCustomName(text);
         clip.IsRenaming = false;
 
@@ -969,6 +972,7 @@ public partial class Theater : UserControl
             _customNames[key] = clip.CustomName;
 
         SaveCustomNames();
+        RecordRename(clip, previousName);
     }
 
     private static string? NormalizeCustomName(string text)
@@ -1048,7 +1052,10 @@ public partial class Theater : UserControl
             MessageBoxImage.Question);
         if (result != MessageBoxResult.Yes) return;
 
-        var restore = ExecuteRestore(clips);
+        var log = new RestoreLog();
+        var restore = ExecuteRestore(clips, log);
+        if (!log.IsEmpty)
+            PushUndo(new RestoreUndo($"restore of {description}", log));
         foreach (var c in clips) c.IsSelected = false;
         UpdateStatus(restore.Failed == 0
             ? $"Restored {restore.Restored} clip(s); rotated out {restore.RotatedOut} oldest active film(s)."
@@ -1074,7 +1081,7 @@ public partial class Theater : UserControl
     /// Restored Movie files retain the canonical backup name, so the monitor and
     /// library refresh reuse the existing backup and row.
     /// </summary>
-    private static TheaterRestoreResult ExecuteRestore(IEnumerable<TheaterClip> clips)
+    private static TheaterRestoreResult ExecuteRestore(IEnumerable<TheaterClip> clips, RestoreLog? log = null)
     {
         var requested = clips
             .Where(c => File.Exists(c.BackupPath))
@@ -1100,6 +1107,7 @@ public partial class Theater : UserControl
                 if (!File.Exists(backupPath))
                     File.Copy(active.Path, backupPath, overwrite: false);
                 File.Delete(active.Path);
+                log?.RotatedOut.Add((backupPath, active.Path));
                 rotatedOut++;
             }
             catch { /* try the next oldest safely backed-up film */ }
@@ -1115,7 +1123,10 @@ public partial class Theater : UserControl
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(clip.SourcePath)!);
+                bool wasPresent = File.Exists(clip.SourcePath);
                 File.Copy(clip.BackupPath, clip.SourcePath, overwrite: true);
+                if (!wasPresent)
+                    log?.Created.Add((clip.BackupPath, clip.SourcePath));
                 clip.SourcePresent = true;
                 restored++;
             }
@@ -1199,14 +1210,14 @@ public partial class Theater : UserControl
 
         var plural = clips.Count == 1 ? "clip" : "clips";
         var result = ToolboxDialog.Show(
-            $"Delete {description}?\n\nThis will remove the backup copy. Source files (if present) will also be deleted.",
+            $"Delete {description}?\n\nThis will remove the backup copy. Source files (if present) will also be deleted.\n\nUNDO can bring them back until you close the Toolbox.",
             "Confirm Delete",
             MessageBoxButton.YesNo,
             MessageBoxImage.Warning);
 
         if (result != MessageBoxResult.Yes) return;
 
-        var (deleted, failed) = ExecuteDelete(clips);
+        var (deleted, failed) = ExecuteDelete(clips, $"delete of {description}");
         RebuildByGameMenu();
         UpdateStatus(failed == 0
             ? $"Deleted {deleted} {plural}."
@@ -1214,33 +1225,47 @@ public partial class Theater : UserControl
         UpdateSelectAllButton();
     }
 
-    private (int Deleted, int Failed) ExecuteDelete(IEnumerable<TheaterClip> clips)
+    /// <summary>
+    /// Removes clips from the library and MCC. The files are moved to the undo
+    /// holding folder rather than erased, so UNDO can put them back.
+    /// </summary>
+    private (int Deleted, int Failed) ExecuteDelete(IEnumerable<TheaterClip> clips, string undoLabel)
     {
         int deleted = 0;
         int failed = 0;
+        var folder = NewUndoFolder();
+        var held = new List<HeldFile>();
+        var names = new Dictionary<string, string>();
 
         foreach (var clip in clips.ToList())
         {
+            int heldBefore = held.Count;
             try
             {
                 if (File.Exists(clip.BackupPath))
-                    File.Delete(clip.BackupPath);
+                    HoldFile(clip.BackupPath, folder, "backup", clip.GameKey, held);
 
                 if (clip.SourcePresent && File.Exists(clip.SourcePath))
-                    File.Delete(clip.SourcePath);
+                    HoldFile(clip.SourcePath, folder, "source", clip.GameKey, held);
 
-                _customNames.Remove(CustomNamesKey(clip));
+                var key = CustomNamesKey(clip);
+                if (_customNames.Remove(key, out var name))
+                    names[key] = name;
                 _clips.Remove(clip);
                 deleted++;
             }
             catch
             {
+                ReleaseHeldFiles(held, heldBefore);
                 failed++;
             }
         }
 
         if (deleted > 0)
+        {
             SaveCustomNames();
+            PushUndo(new DeleteUndo(undoLabel, folder, held, names));
+        }
 
         return (deleted, failed);
     }

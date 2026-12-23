@@ -203,6 +203,29 @@ public static class MccInstallationResolver
     }
 }
 
+/// <summary>Starts MCC the way double-clicking its launcher does.</summary>
+internal static class MccLauncher
+{
+    public static string LauncherPath(string? root) => Path.Combine(root ?? "", "mcclauncher.exe");
+
+    /// <summary>Null when MCC was started, otherwise why it was not.</summary>
+    public static string? Launch(string? root)
+    {
+        string launcher = LauncherPath(root);
+        if (!File.Exists(launcher))
+            return "MCC launcher was not found at the saved installation path.";
+        try
+        {
+            Process.Start(new ProcessStartInfo { FileName = launcher, WorkingDirectory = root, UseShellExecute = true })?.Dispose();
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return $"MCC could not launch: {ex.Message}";
+        }
+    }
+}
+
 internal static class MccProcessLocator
 {
     private static readonly string[] RuntimeProcessNames =
@@ -212,32 +235,28 @@ internal static class MccProcessLocator
         "MCC"
     ];
 
+    /// <summary>
+    /// Lists MCC's processes now (three full process snapshots). The caller owns the results.
+    /// Code that polls should read <see cref="MccProcessTracker"/> instead; every call here
+    /// refreshes that cache too.
+    /// </summary>
     public static IEnumerable<Process> GetRuntimeProcesses(string? preferredRoot = null)
     {
         var processes = RuntimeProcessNames.SelectMany(name =>
         {
             try { return Process.GetProcessesByName(name); }
             catch { return []; }
-        });
+        }).ToArray();
 
-        var preferredKind = MccInstallationResolver.DetectKind(preferredRoot);
+        MccProcessTracker.Publish(processes);
+        if (processes.Length < 2)
+            return processes;
+
+        var preferredKind = MccProcessTracker.KindOf(preferredRoot);
         return processes
             .OrderByDescending(process => GetPreference(process, preferredKind))
             .ThenByDescending(GetStartTime)
             .ToArray();
-    }
-
-    public static Process? GetLatestRuntimeProcess(string? preferredRoot = null)
-    {
-        var processes = GetRuntimeProcesses(preferredRoot).ToArray();
-        if (processes.Length == 0)
-            return null;
-
-        var selected = processes[0];
-        for (int index = 1; index < processes.Length; index++)
-            processes[index].Dispose();
-
-        return selected;
     }
 
     private static int GetPreference(Process process, MccInstallationKind preferredKind)
@@ -246,18 +265,7 @@ internal static class MccProcessLocator
         try { processName = process.ProcessName; }
         catch { return 0; }
 
-        var isSteamRuntime = processName.Equals("MCC-Win64-Shipping", StringComparison.OrdinalIgnoreCase);
-        var isStoreRuntime = processName.Equals("MCCWinStore-Win64-Shipping", StringComparison.OrdinalIgnoreCase);
-        var isLegacyRuntime = processName.Equals("MCC", StringComparison.OrdinalIgnoreCase);
-
-        return preferredKind switch
-        {
-            MccInstallationKind.Steam when isSteamRuntime => 2,
-            MccInstallationKind.MicrosoftStore when isStoreRuntime => 2,
-            MccInstallationKind.Steam or MccInstallationKind.MicrosoftStore when isLegacyRuntime => 1,
-            MccInstallationKind.Unknown when isSteamRuntime || isStoreRuntime || isLegacyRuntime => 1,
-            _ => 0
-        };
+        return MccProcessTracker.Preference(processName, preferredKind);
     }
 
     private static DateTime GetStartTime(Process process)

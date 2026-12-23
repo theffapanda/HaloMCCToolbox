@@ -70,6 +70,7 @@ public class ProxyService : IDisposable
 
     private readonly object _banSpartanTokenLock = new();
     private readonly object _smartMatchAuthLock = new();
+    internal DualQueue DualQueue { get; }
     private Dictionary<string, string> _smartMatchRequestHeaders = new(StringComparer.OrdinalIgnoreCase);
     private string _smartMatchServiceConfigId = "";
     private DateTimeOffset _smartMatchAuthCapturedAtUtc;
@@ -79,6 +80,7 @@ public class ProxyService : IDisposable
     private string _latestBanSpartanToken = "";
     private DateTimeOffset _latestBanSpartanTokenCapturedAtUtc;
     private string _latestBanSpartanTokenSourceHost = "";
+
 
     // In-memory copy of the saved matchmaking session — used for session discovery injection
     private SavedHandleInfo? _lastMatchSession;
@@ -219,6 +221,36 @@ public class ProxyService : IDisposable
         LoadPersistedBanSpartanToken();
         if (!LoadPersistedSmartMatchAuthorization())
             TryMigratePersistedSmartMatchAuthorization();
+
+        RejoinFixPaths.EnsureRootDirectory();
+        DualQueue = new DualQueue(
+            SendDualQueueRequestAsync,
+            message => RejoinFixDiagnostics.Info("dual-queue", message),
+            RejoinFixPaths.DualQueueLearnedFile);
+        var menu = new MccMenu(message => RejoinFixDiagnostics.Info("dual-queue", message), RejoinFixPaths.MenuSwitchPicturesDirectory);
+        DualQueue.PressMenus = menu.SwitchAsync;
+        DualQueue.LookAtMenu = menu.LookAsync;
+        DualQueue.GameReport = MccMenu.LastGameReport;
+    }
+
+    // Goes straight to Xbox, so the proxy never mistakes these for MCC's own requests.
+    private async Task<(int Code, string Body)> SendDualQueueRequestAsync(
+        HttpMethod method, string url, string contract, string? body, bool ifMatch, CancellationToken token)
+    {
+        using var request = CreateSmartMatchRequest(method, new Uri(url), body);
+        request.Headers.Remove("X-Xbl-Contract-Version");
+        request.Headers.TryAddWithoutValidation("X-Xbl-Contract-Version", contract);
+        if (ifMatch)
+            request.Headers.TryAddWithoutValidation("If-Match", "*");
+        using var response = await _refreshClient.SendAsync(request, token);
+        return ((int)response.StatusCode, await response.Content.ReadAsStringAsync(token));
+    }
+
+    // A failure here must never break the request MCC is waiting on.
+    private static void RunDualQueueHook(Action hook)
+    {
+        try { hook(); }
+        catch (Exception ex) { RejoinFixDiagnostics.Warn("dual-queue", $"Hook failed: {ex.Message}"); }
     }
 
     private void CaptureSmartMatchAuthorization(
@@ -589,6 +621,8 @@ public class ProxyService : IDisposable
         _cachedGameServerInfo = serverInfo;
         _currentObservedGameServerInfo = serverInfo;
         PersistGameServerToDisk(serverInfo);
+        string region = GameServerRegionResolver.GetRegionLabel(serverInfo);
+        RunDualQueueHook(() => DualQueue.ObserveServer(string.IsNullOrWhiteSpace(region) ? serverInfo.Region : region));
         OnGameServerChanged?.Invoke(this, serverInfo);
     }
 
@@ -1073,6 +1107,7 @@ public class ProxyService : IDisposable
     public void Stop()
     {
         EndProxyRun();
+        DualQueue.Shutdown(TimeSpan.FromSeconds(3));
 
         // Always attempt restoration. Startup can be interrupted after Windows
         // was changed but before IsRunning was committed.
@@ -1226,6 +1261,9 @@ public class ProxyService : IDisposable
             headers.TryGetValue("content-encoding", out var ce);
             entry.RequestBody = TryDecompressGzip(rawBytes, ce);
 
+            if (req.Method == "PUT")
+                RunDualQueueHook(() => DualQueue.ObserveSessionPut(req.RequestUri, entry.RequestBody));
+
             // Persist to disk IMMEDIATELY — before awaiting the response — so a game
             // crash between the request and response doesn't lose the game session ref.
             if (req.RequestUri.Host.EndsWith("sessiondirectory.xboxlive.com", StringComparison.OrdinalIgnoreCase) &&
@@ -1254,6 +1292,8 @@ public class ProxyService : IDisposable
             req.RequestUri.Host.EndsWith("sessiondirectory.xboxlive.com", StringComparison.OrdinalIgnoreCase) &&
             req.RequestUri.AbsolutePath.Contains("/CascadeMatchTicketSession/sessions/", StringComparison.OrdinalIgnoreCase) &&
             IsMemberLeaveDocument(entry.RequestBody);
+        if (isSmartMatchDelete)
+            RunDualQueueHook(() => DualQueue.ObserveTicketDelete(req.RequestUri));
         if (isSmartMatchDelete || isTicketSessionLeave)
         {
             OnSmartMatchWaitCancelled?.Invoke(this, EventArgs.Empty);
@@ -1279,7 +1319,7 @@ public class ProxyService : IDisposable
                               req.RequestUri.AbsolutePath.Contains("/sessions/", StringComparison.OrdinalIgnoreCase) &&
                               IsMemberLeaveDocument(entry.RequestBody);
 
-        if (isLeaveRequest)
+        if (isLeaveRequest && !DualQueue.WasHandedOver(req.RequestUri))
         {
             if (TryRespondToProtectedReservationLeave(e, entry))
                 return;
@@ -2102,6 +2142,8 @@ public class ProxyService : IDisposable
     /// Returns true when MCC is PUTting a session DOCUMENT (not a /members/ sub-resource)
     /// and has included an If-Match header — the condition that triggers MPSD 412 replies
     /// when the ETag went stale during MCC's 40-second startup sequence.
+    /// "If-Match: *" is left alone: it accepts any version, so it cannot go stale. Replacing it with one
+    /// version made Xbox refuse the join (412) whenever another player joined in the same instant.
     /// </summary>
     private static bool IsSessionPutWithIfMatch(Titanium.Web.Proxy.Http.Request req)
     {
@@ -2111,7 +2153,7 @@ public class ProxyService : IDisposable
         if (!path.Contains("/sessions/",      StringComparison.OrdinalIgnoreCase)) return false;
         if ( path.Contains("/members/",       StringComparison.OrdinalIgnoreCase)) return false; // member sub-resource, not session doc
         foreach (var h in req.Headers)
-            if (h.Name.Equals("If-Match", StringComparison.OrdinalIgnoreCase)) return true;
+            if (h.Name.Equals("If-Match", StringComparison.OrdinalIgnoreCase)) return h.Value.Trim() != "*";
         return false;
     }
 
@@ -3252,6 +3294,9 @@ public class ProxyService : IDisposable
             e.SetResponseBodyString(smartMatchBody);
             smartMatchBodyRead = true;
             ObserveSmartMatchResponse(entry, smartMatchBody);
+            if (resp.StatusCode is 200 or 201)
+                RunDualQueueHook(() => DualQueue.ObserveTicketAccepted(
+                    new Uri(entry.Url), entry.RequestBody, smartMatchBody));
         }
 
         // Temporary diagnostic: inspect the XSTS issuance response only, then
@@ -3710,6 +3755,8 @@ public class ProxyService : IDisposable
             var squadBody = await e.GetResponseBodyAsString();
             ObserveNetworkRegionLatencies(squadBody, "squad-response");
             ObserveSquadSessionDocument(entry.Url, squadBody, "response-get");
+            RunDualQueueHook(DualQueue.ObserveSquadRead);
+            RunDualQueueHook(() => DualQueue.ObserveSquad(new Uri(entry.Url), squadBody));
             e.SetResponseBodyString(squadBody);
             if (string.IsNullOrEmpty(entry.ResponseBody))
                 entry.ResponseBody = squadBody;
@@ -3718,6 +3765,8 @@ public class ProxyService : IDisposable
         if (!smartMatchBodyRead && !xstsResponseRead && !injected && !memberInjected && !authoritativeMatchBodyRead && isJson && resp.HasBody && (entry.Method == "GET" || entry.Method == "POST") && ShouldReadBody(entry.Url))
         {
             var body = await e.GetResponseBodyAsString();
+            if (resp.StatusCode == 200)
+                RunDualQueueHook(() => body = DualQueue.RewriteSessionResponse(new Uri(entry.Url), body));
             ObserveNetworkRegionLatencies(body, entry.Url);
             PersistMatchmakingSessionDocument(entry.Url, body);
             entry.ResponseBody = body;
@@ -3733,6 +3782,8 @@ public class ProxyService : IDisposable
         if (string.IsNullOrWhiteSpace(body) ||
             !url.Contains("sessiondirectory.xboxlive.com", StringComparison.OrdinalIgnoreCase))
             return;
+
+        RunDualQueueHook(() => DualQueue.ObserveMatchDocument(new Uri(url), body));
 
         string? path = null;
         string label = "";
@@ -3944,13 +3995,26 @@ public class ProxyService : IDisposable
                 entry.RequestBody,
                 responseBody = body
             }, new JsonSerializerOptions { WriteIndented = true }));
-
-
         }
         catch (Exception ex)
         {
             RejoinFixDiagnostics.Warn("smartmatch", $"Failed to parse wait estimate: {ex.Message}");
         }
+    }
+
+    private HttpRequestMessage CreateSmartMatchRequest(HttpMethod method, Uri uri, string? body = null)
+    {
+        Dictionary<string, string> headers;
+        lock (_smartMatchAuthLock)
+            headers = new Dictionary<string, string>(_smartMatchRequestHeaders, StringComparer.OrdinalIgnoreCase);
+        var request = new HttpRequestMessage(method, uri);
+        foreach (var (name, value) in headers)
+            request.Headers.TryAddWithoutValidation(name, value);
+        request.Headers.Remove("X-Xbl-Contract-Version");
+        request.Headers.TryAddWithoutValidation("X-Xbl-Contract-Version", "103");
+        if (body is not null)
+            request.Content = new StringContent(body, Encoding.UTF8, "application/json");
+        return request;
     }
 
     private string? _rejectedPopulationAuthorization;

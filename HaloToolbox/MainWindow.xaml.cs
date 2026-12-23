@@ -192,6 +192,17 @@ namespace HaloToolbox
         private GameNetworkStatsOverlayWindow? _matchmakingWaitOverlay;
         private GameNetworkStatsOverlayWindow? _sessionStatsOverlay;
         private GameNetworkStatsOverlayWindow? _combinedNetworkSessionOverlay;
+        private GameNetworkStatsOverlayWindow? _lobbyScoutOverlay;
+        private bool _lobbyScoutOverlayEnabled;
+        // True from the moment a matchmaking search starts until it is cancelled
+        // or the game connects to the match server. The lobby scout is only
+        // drawn inside that window, never on menus or during a game.
+        private bool _lobbyScoutSearchActive;
+        private DateTime? _lobbyScoutMatchFoundUtc;
+        private string _lobbyScoutTicketId = "";
+        private int _lobbyScoutSearchId;
+        private DateTime _lastNetworkTrafficSnapshotAtUtc = DateTime.MinValue;
+        private List<StatsPlayerRow> _lobbyScoutRows = new();
         private OverlayRepositionHelpWindow? _overlayRepositionHelpWindow;
         private bool _networkStatsOverlayEnabled = true;
         private bool _matchmakingWaitOverlayEnabled = true;
@@ -217,6 +228,7 @@ namespace HaloToolbox
         private Theater? _theaterTab;
         private Playlists? _playlistsTab;
         private Vpn? _vpnTab;
+        private PlayerProfileView? _playerProfileTab;
         private BanChecker? _banCheckerTab;
         private MatchHistory? _matchHistoryTab;
         private string _playlistsMccPath = App.DefaultMccPath;
@@ -401,6 +413,8 @@ namespace HaloToolbox
             _statsWaypointTokenTimer.Tick += StatsWaypointTokenTimer_Tick;
             RestoreMainWindowPlacement();
             LoadSectionVisibility();
+            InitializeMultiQueue();
+            InitializeUpdates();
             _lastMainTab = MainTabs.SelectedItem as TabItem;
             MainTabs.SelectionChanged += MainTabs_SelectionChanged;
             if (App.LoadSetupPreference("OpenLastSection", true))
@@ -419,7 +433,11 @@ namespace HaloToolbox
             ChkNetworkStatsOverlay.IsChecked = _networkStatsOverlayEnabled;
             _matchmakingWaitOverlayEnabled = App.LoadMatchmakingWaitOverlayEnabled();
             ChkMatchmakingWaitOverlay.IsChecked = _matchmakingWaitOverlayEnabled;
-            _combinedNetworkSessionOverlayEnabled = App.LoadCombinedNetworkSessionOverlayEnabled();
+            _lobbyScoutOverlayEnabled = App.LoadLobbyScoutOverlayEnabled();
+            ChkLobbyScoutOverlay.IsChecked = _lobbyScoutOverlayEnabled;
+            _multiQueueOverlayEnabled = App.LoadMultiQueueOverlayEnabled();
+            ChkMultiQueueOverlay.IsChecked = _multiQueueOverlayEnabled;
+            _combinedNetworkSessionOverlayEnabled =App.LoadCombinedNetworkSessionOverlayEnabled();
             CombinedNetworkSessionOverlayToggle.IsChecked = _combinedNetworkSessionOverlayEnabled;
             string savedRejoinFirewallMode = App.LoadRejoinFirewallMode();
             bool hadRejoinFirewallEnabled =
@@ -468,6 +486,9 @@ namespace HaloToolbox
                 Dispatcher.InvokeAsync(() =>
                 {
                     _smartMatchWaitEstimate = null;
+                    _lobbyScoutMatchFoundUtc = DateTime.UtcNow;
+                    _lobbyScoutSearchActive = true;
+                    RejoinFixDiagnostics.Info("lobby-scout", "Match found; panel held until the game connects.");
                     _smartMatchHopperPopulation = null;
                     _matchmakingPopulationTimer.Stop();
                     StatsMatchmakingWaitLabel.Text = "";
@@ -521,6 +542,14 @@ namespace HaloToolbox
                 Dispatcher.InvokeAsync(() =>
                 {
                     _smartMatchWaitEstimate = estimate;
+                    _lobbyScoutSearchActive = true;
+                    _lobbyScoutMatchFoundUtc = null;
+                    if (!string.Equals(estimate.TicketId, _lobbyScoutTicketId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _lobbyScoutTicketId = estimate.TicketId;
+                        _lobbyScoutSearchId++;
+                        RejoinFixDiagnostics.Info("lobby-scout", $"Search {_lobbyScoutSearchId} started.");
+                    }
                     _smartMatchHopperPopulation = null;
                     _smartMatchHopperDisplayName = EnsurePlaylistsTab().GetMatchmakingHoppers()
                         .FirstOrDefault(x => x.HopperName.Equals(
@@ -545,6 +574,15 @@ namespace HaloToolbox
                 Dispatcher.InvokeAsync(() =>
                 {
                     _smartMatchWaitEstimate = null;
+                    // MCC also drops its ticket when a match is found, so this
+                    // only ends the lobby scout if no match has been found yet.
+                    if (_lobbyScoutMatchFoundUtc is null)
+                        _lobbyScoutSearchActive = false;
+                    RejoinFixDiagnostics.Info(
+                        "lobby-scout",
+                        _lobbyScoutMatchFoundUtc is null
+                            ? "Ticket dropped before a match was found; search ended."
+                            : "Ticket dropped after match found; ignored.");
                     _smartMatchHopperPopulation = null;
                     _smartMatchHopperDisplayName = "";
                     _matchmakingPopulationTimer.Stop();
@@ -713,6 +751,120 @@ namespace HaloToolbox
             Firewall
         }
 
+        private void InitializeMultiQueue()
+        {
+            _multiQueueView = new MultiQueueView(_rejoinProxy.DualQueue,
+                () => _rejoinProxy.CurrentSquadMemberCount,
+                () => _rejoinProxy.IsRunning && !_rejoinWinHttpManualNeeded,
+                StartRejoinFixForQueueAsync,
+                RejoinFixPaths.MultiQueueOptionsFile, RejoinFixPaths.DualQueueSelectionFile);
+            MultiQueueHost.Content = _multiQueueView;
+            _rejoinProxy.DualQueue.StatusChanged += _ => Dispatcher.BeginInvoke(() =>
+            {
+                _dualQueueStatusAt = DateTimeOffset.Now;
+                _multiQueueView.Refresh();
+                UpdateDualQueueOverlay();
+            });
+            Closed += (_, _) => { _dualQueueTimer.Stop(); _dualQueueOverlay?.Close(); };
+            // Heard as well as seen: the player may be looking away while searching.
+            _rejoinProxy.DualQueue.SwitchRequested += _ => Task.Run(_multiQueueView.PlayMatchSound);
+            _dualQueueTimer.Tick += (_, _) => { LogDualQueueTraffic(); _multiQueueView.Refresh(); UpdateDualQueueOverlay(); UpdateMccStatusRow(); };
+            _dualQueueTimer.Start();
+        }
+
+        private readonly System.Windows.Threading.DispatcherTimer _dualQueueTimer = new() { Interval = TimeSpan.FromSeconds(1) };
+        private MultiQueueView _multiQueueView = null!;
+
+        // Shows how far MCC gets with the other players. Their addresses are left out on purpose.
+        private void LogDualQueueTraffic()
+        {
+            if (_rejoinProxy.DualQueue.Connecting is not { } join || ++_dualQueueTicks % 3 != 0) return;
+            string rate = _lastNetworkTrafficSnapshot is { } traffic
+                ? $"{traffic.UploadPacketsPerSecond:0} up, {traffic.DownloadPacketsPerSecond:0} down packets/s" : "none measured";
+            RejoinFixDiagnostics.Info("dual-queue", $"{join.Kind} match game traffic at {join.Seconds:0} s: {rate}.");
+        }
+
+        private int _dualQueueTicks;
+        private DualQueueOverlayWindow? _dualQueueOverlay;
+        private bool _multiQueueOverlayEnabled = true;
+        private DateTimeOffset _dualQueueStatusAt;
+
+        private void UpdateDualQueueOverlay()
+        {
+            UpdateDualQueueOverlayText();
+            UpdateSearchWithoutMccSwitch();
+        }
+
+        private DualQueueToggleWindow? _searchWithoutMccSwitch;
+
+        // The one part of the overlay that takes clicks: QUEUE, the same switch as on the tab. Shown whenever the proxy runs and no game is
+        // being played, so Multi Queue can be turned on and off while sitting in MCC's menus; hidden while the overlay is being moved, so a
+        // drag never toggles it.
+        private void UpdateSearchWithoutMccSwitch()
+        {
+            var queue = _rejoinProxy.DualQueue;
+            var overlay = _dualQueueOverlay ??= new DualQueueOverlayWindow();
+            if (!_multiQueueOverlayEnabled || !_rejoinProxy.IsRunning || queue.Playing || _networkStatsOverlayMoveEnabled || overlay.GameArea(overlay) is null)
+            {
+                _searchWithoutMccSwitch?.Hide();
+                return;
+            }
+            if (_searchWithoutMccSwitch is null)
+            {
+                _searchWithoutMccSwitch = new DualQueueToggleWindow();
+                _searchWithoutMccSwitch.Toggled += () =>
+                {
+                    _multiQueueView.ToggleQueue();
+                    UpdateDualQueueOverlay();
+                };
+                _searchWithoutMccSwitch.AutoSwitchToggled += () =>
+                {
+                    _multiQueueView.ToggleAutoSwitch();
+                    UpdateDualQueueOverlay();
+                };
+                Closed += (_, _) => _searchWithoutMccSwitch.Close();
+            }
+            _searchWithoutMccSwitch.Render(_multiQueueView.QueueOn, queue.IdleSearching, _multiQueueView.AutoSwitchOn);
+            if (!_searchWithoutMccSwitch.IsVisible) _searchWithoutMccSwitch.Show(); // the screen's scale is only known once shown
+            if (overlay.GameArea(_searchWithoutMccSwitch) is not { } game)
+            {
+                _searchWithoutMccSwitch.Hide();
+                return;
+            }
+            _searchWithoutMccSwitch.Place(overlay.Shown, game);
+        }
+
+        // Shown while a search runs, while a match is held, while MCC is taken back after a game, for a few seconds after anything changes
+        // (not for "Ready", which the QUEUE button beside it already says), and while being moved. Never during a game: messages such as "Connected" arrive 45 s after joining, when the game has already begun.
+        private void UpdateDualQueueOverlayText()
+        {
+            if (!_multiQueueOverlayEnabled)
+            {
+                _dualQueueOverlay?.Hide();
+                return;
+            }
+            var queue = _rejoinProxy.DualQueue;
+            var held = queue.Held;
+            var rows = queue.Queues;
+            bool searching = queue.Enabled && rows.Any(row => row.State is "searching" or "submitted");
+            bool idle = held is null && queue.OwnMatch is null && (queue.Playing ||
+                !searching && queue.ReturningTo is null && (queue.OnlyReady || DateTimeOffset.Now - _dualQueueStatusAt > TimeSpan.FromSeconds(10)));
+            _dualQueueOverlay?.SetMoveMode(_networkStatsOverlayMoveEnabled);
+            if (idle && !_networkStatsOverlayMoveEnabled)
+            {
+                _dualQueueOverlay?.Hide();
+                return;
+            }
+            if (_dualQueueOverlay is null)
+            {
+                _dualQueueOverlay = new DualQueueOverlayWindow();
+                _dualQueueOverlay.SetMoveMode(_networkStatsOverlayMoveEnabled);
+            }
+            if (idle) _dualQueueOverlay.RenderSample();
+            else _dualQueueOverlay.Render(queue.ReturningTo is null ? rows : [], held, queue.Moving, queue.Status, queue.OwnMatch); // the old searches mean nothing after a game
+            if (!_dualQueueOverlay.PlaceOverMcc()) _dualQueueOverlay.Hide();
+        }
+
         private void SidebarNavigation_Click(object sender, RoutedEventArgs e)
         {
             if (sender is not RadioButton { Tag: string target })
@@ -727,11 +879,13 @@ namespace HaloToolbox
             TabItem? section = target switch
             {
                 "H3Mods" => H3ModsSection,
+                "MultiQueue" => MultiQueueSection,
                 "Playlists" => PlaylistsSection,
                 "Vpn" => VpnSection,
                 "Stats" => StatsSection,
                 "Population" => PopulationSection,
                 "MatchHistory" => MatchHistorySection,
+                "PlayerProfile" => PlayerProfileSection,
                 "BanChecker" => BanCheckerSection,
                 "Theater" => TheaterSection,
                 "Downpatch" => DownpatchSection,
@@ -847,11 +1001,13 @@ namespace HaloToolbox
                     _ => SidebarHomeButton
                 }
                 : ReferenceEquals(selectedTab, H3ModsSection) ? SidebarModsButton
+                : ReferenceEquals(selectedTab, MultiQueueSection) ? SidebarMultiQueueButton
                 : ReferenceEquals(selectedTab, PlaylistsSection) ? SidebarPlaylistsButton
                 : ReferenceEquals(selectedTab, VpnSection) ? SidebarVpnButton
                 : ReferenceEquals(selectedTab, StatsSection) ? SidebarStatsButton
                 : ReferenceEquals(selectedTab, PopulationSection) ? SidebarPopulationButton
                 : ReferenceEquals(selectedTab, MatchHistorySection) ? SidebarMatchHistoryButton
+                : ReferenceEquals(selectedTab, PlayerProfileSection) ? SidebarPlayerProfileButton
                 : ReferenceEquals(selectedTab, BanCheckerSection) ? SidebarBanCheckerButton
                 : ReferenceEquals(selectedTab, DownpatchSection) ? SidebarDownpatchButton
                 : ReferenceEquals(selectedTab, TheaterSection) ? SidebarTheaterButton
@@ -875,11 +1031,7 @@ namespace HaloToolbox
                 _homeMccStatusPath = mccPath;
                 _homeMccStatusFound = Directory.Exists(Path.Combine(mccPath, "halo3", "maps"));
             }
-            bool mccFound = _homeMccStatusFound;
-            SetToolboxStatusText(
-                HomeMccStatus,
-                mccFound ? App.GetMccInstallationLabel(mccPath) : "NOT FOUND",
-                mccFound ? "#39FF14" : "#FF6A00");
+            UpdateMccStatusRow();
 
             bool vpnConnected = !string.IsNullOrWhiteSpace(VpnConnectionPresence.ConnectedRegion);
             SetToolboxStatusText(
@@ -893,6 +1045,48 @@ namespace HaloToolbox
                 HomeFeaturesStatus,
                 _rejoinProxy.IsRunning ? (_rejoinWinHttpManualNeeded ? "SETUP NEEDED" : "● ON") : "● OFF",
                 _rejoinProxy.IsRunning ? (_rejoinWinHttpManualNeeded ? "#FF6A00" : "#39FF14") : "#71869A");
+        }
+
+        private DateTime _mccLaunchedAtUtc = DateTime.MinValue;
+        private bool _mccLauncherFound;
+        private string? _mccLauncherCheckedPath;
+
+        // The MCC row of TOOLBOX STATUS: which install, or that it is running, with LAUNCH beside it while MCC is closed.
+        // Refreshed every second, so the button goes away once MCC is up and comes back after it closes.
+        private void UpdateMccStatusRow()
+        {
+            if (HomeMccStatus is null || _homeMccStatusPath is not { } mccPath)
+                return;
+
+            bool found = _homeMccStatusFound, running = found && MccProcessTracker.IsRunning();
+            if (running) _mccLaunchedAtUtc = DateTime.MinValue;
+            // The launcher and anti-cheat take a while to bring MCC up; no second launch in the meantime.
+            bool launching = !running && DateTime.UtcNow - _mccLaunchedAtUtc < TimeSpan.FromSeconds(45);
+            if (!string.Equals(_mccLauncherCheckedPath, mccPath, StringComparison.OrdinalIgnoreCase))
+            {
+                _mccLauncherCheckedPath = mccPath;
+                _mccLauncherFound = File.Exists(MccLauncher.LauncherPath(mccPath));
+            }
+
+            SetToolboxStatusText(
+                HomeMccStatus,
+                !found ? "NOT FOUND" : running ? "● RUNNING" : launching ? "LAUNCHING" : App.GetMccInstallationLabel(mccPath),
+                !found ? "#FF6A00" : launching ? "#00C8FF" : "#39FF14");
+            MccLaunchButton.Visibility = found && !running && !launching && _mccLauncherFound ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private void MccLaunch_Click(object sender, RoutedEventArgs e)
+        {
+            if (MccLauncher.Launch(_homeMccStatusPath) is { } problem)
+            {
+                AppendLog("[ERROR]", problem, "#FF2D55");
+                SetStatus(problem, "#FF2D55");
+                return;
+            }
+            _mccLaunchedAtUtc = DateTime.UtcNow;
+            AppendLog("[RUN]", "MCC launched.", "#FF6A00");
+            SetStatus("Launching MCC...", "#00C8FF");
+            UpdateMccStatusRow();
         }
 
         private bool IsMicrosoftStoreInstallation =>
@@ -976,6 +1170,33 @@ namespace HaloToolbox
             return _banCheckerTab;
         }
 
+        private PlayerProfileView EnsurePlayerProfileTab()
+        {
+            if (_playerProfileTab is not null)
+                return _playerProfileTab;
+
+            _playerProfileTab = new PlayerProfileView(FetchPlayerProfileAsync);
+            PlayerProfileHost.Content = _playerProfileTab;
+            return _playerProfileTab;
+        }
+
+        private async Task<PlayerProfile> FetchPlayerProfileAsync(string target)
+        {
+            if (!_rejoinProxy.TryGetLatestBanSpartanToken(out var token, out _, out _))
+                throw new InvalidOperationException(
+                    "MCC authorization is missing. Start the MCC Data Proxy on Dashboard, launch MCC, sign in, and open Multiplayer.");
+            try
+            {
+                return await new PlayerProfileService(StatsHttp).FetchAsync(target, token);
+            }
+            catch (PlayerProfileUnauthorizedException)
+            {
+                _rejoinProxy.ClearBanSpartanToken(token);
+                throw new InvalidOperationException(
+                    "MCC rejected the stored authorization, so it was cleared. Start the MCC Data Proxy, launch MCC, and open Multiplayer to capture a new one.");
+            }
+        }
+
         private MatchHistory EnsureMatchHistoryTab()
         {
             EnsureStatsInitialized();
@@ -1026,6 +1247,8 @@ namespace HaloToolbox
             }
             else if (ReferenceEquals(selectedTab, MatchHistorySection))
                 EnsureMatchHistoryTab();
+            else if (ReferenceEquals(selectedTab, PlayerProfileSection))
+                EnsurePlayerProfileTab();
             else if (ReferenceEquals(selectedTab, BanCheckerSection))
                 EnsureBanCheckerTab().RefreshAuthorizationStatus();
         }
@@ -1192,6 +1415,7 @@ namespace HaloToolbox
         [
             ("Maps", SidebarMapsButton, ShowMapsSection),
             ("H3Mods", H3ModsSection, ShowH3ModsSection),
+            ("MultiQueue", MultiQueueSection, ShowMultiQueueSection),
             ("Playlists", PlaylistsSection, ShowPlaylistsSection),
             ("Vpn", VpnSection, ShowVpnSection),
             ("Overlays", SidebarOverlaysButton, ShowOverlaysSection),
@@ -1199,6 +1423,7 @@ namespace HaloToolbox
             ("Stats", StatsSection, ShowStatsSection),
             ("Population", PopulationSection, ShowPopulationSection),
             ("MatchHistory", MatchHistorySection, ShowMatchHistorySection),
+            ("PlayerProfile", PlayerProfileSection, ShowPlayerProfileSection),
             ("BanChecker", BanCheckerSection, ShowBanCheckerSection),
             ("Theater", TheaterSection, ShowTheaterSection),
             ("Downpatch", DownpatchSection, ShowDownpatchSection),
@@ -1418,7 +1643,7 @@ namespace HaloToolbox
             _gameServerConnectionMonitor.Start();
 
             if (!_networkStatsOverlayEnabled && !_matchmakingWaitOverlayEnabled &&
-                !_combinedNetworkSessionOverlayEnabled &&
+                !_combinedNetworkSessionOverlayEnabled && !_lobbyScoutOverlayEnabled &&
                 !_obsBrowserOverlaySessionStatsEnabled && !_obsBrowserOverlayEnabled)
             {
                 _networkStatsMonitor.Stop();
@@ -1428,7 +1653,7 @@ namespace HaloToolbox
                 return;
             }
 
-            if (_networkStatsOverlayEnabled || _matchmakingWaitOverlayEnabled ||
+            if (_networkStatsOverlayEnabled || _matchmakingWaitOverlayEnabled || _lobbyScoutOverlayEnabled ||
                 _combinedNetworkSessionOverlayEnabled || _obsBrowserOverlaySessionStatsEnabled)
             {
                 EnsureGameNetworkStatsOverlay();
@@ -1524,7 +1749,7 @@ namespace HaloToolbox
 
         private void ClearNetworkStatsOverlayDisplay()
         {
-            if ((!_networkStatsOverlayEnabled && !_matchmakingWaitOverlayEnabled &&
+            if ((!_networkStatsOverlayEnabled && !_matchmakingWaitOverlayEnabled && !_lobbyScoutOverlayEnabled &&
                  !_combinedNetworkSessionOverlayEnabled && !_obsBrowserOverlayEnabled) || !_rejoinProxy.IsRunning)
                 return;
 
@@ -1561,7 +1786,9 @@ namespace HaloToolbox
         private void UpdateNetworkTrafficOverlay(NetworkTrafficSnapshot snapshot)
         {
             _lastNetworkTrafficSnapshot = snapshot;
-            if ((!_networkStatsOverlayEnabled && !_combinedNetworkSessionOverlayEnabled && !_obsBrowserOverlayEnabled) || !_rejoinProxy.IsRunning)
+            _lastNetworkTrafficSnapshotAtUtc = DateTime.UtcNow;
+            if ((!_networkStatsOverlayEnabled && !_combinedNetworkSessionOverlayEnabled &&
+                 !_obsBrowserOverlayEnabled && !_lobbyScoutOverlayEnabled) || !_rejoinProxy.IsRunning)
                 return;
 
             if (_networkStatsOverlayEnabled || _combinedNetworkSessionOverlayEnabled)
@@ -1610,6 +1837,11 @@ namespace HaloToolbox
             else if ((!_combinedNetworkSessionOverlayEnabled || _combinedNetworkSessionObsOnly) && _combinedNetworkSessionOverlay is not null)
                 CloseComponentOverlay(ref _combinedNetworkSessionOverlay);
 
+            if (_lobbyScoutOverlayEnabled && _lobbyScoutOverlay is null)
+                _lobbyScoutOverlay = CreateComponentOverlay("lobby");
+            else if (!_lobbyScoutOverlayEnabled && _lobbyScoutOverlay is not null)
+                CloseComponentOverlay(ref _lobbyScoutOverlay);
+
             foreach (var overlay in AllGameOverlays())
             {
                 overlay.SetPreferredProcessId(TryGetMccProcessId());
@@ -1635,6 +1867,7 @@ namespace HaloToolbox
                 if (ReferenceEquals(_matchmakingWaitOverlay, overlay)) _matchmakingWaitOverlay = null;
                 if (ReferenceEquals(_sessionStatsOverlay, overlay)) _sessionStatsOverlay = null;
                 if (ReferenceEquals(_combinedNetworkSessionOverlay, overlay)) _combinedNetworkSessionOverlay = null;
+                if (ReferenceEquals(_lobbyScoutOverlay, overlay)) _lobbyScoutOverlay = null;
             };
             overlay.Show();
             return overlay;
@@ -1646,6 +1879,7 @@ namespace HaloToolbox
             if (_matchmakingWaitOverlay is not null) yield return _matchmakingWaitOverlay;
             if (_sessionStatsOverlay is not null) yield return _sessionStatsOverlay;
             if (_combinedNetworkSessionOverlay is not null) yield return _combinedNetworkSessionOverlay;
+            if (_lobbyScoutOverlay is not null) yield return _lobbyScoutOverlay;
         }
 
         private void GameNetworkStatsOverlay_RelativePlacementChanged(object? sender, Rect placement)
@@ -1664,8 +1898,7 @@ namespace HaloToolbox
         {
             try
             {
-                using var process = MccProcessLocator.GetLatestRuntimeProcess(App.LoadMccInstallationPath());
-                return process?.Id;
+                return MccProcessTracker.GetLatestProcessId();
             }
             catch
             {
@@ -1680,7 +1913,40 @@ namespace HaloToolbox
             _matchmakingWaitOverlay = null;
             _sessionStatsOverlay = null;
             _combinedNetworkSessionOverlay = null;
+            _lobbyScoutOverlay = null;
             foreach (var overlay in overlays) overlay.Close();
+        }
+
+        private void ChkLobbyScoutOverlay_Checked(object sender, RoutedEventArgs e)
+        {
+            _lobbyScoutOverlayEnabled = true;
+            if (!_mainWindowInitialized) return;
+            App.SaveLobbyScoutOverlayEnabled(true);
+            if (_rejoinProxy.IsRunning)
+                EnsureGameNetworkStatsOverlay();
+            AppendLog("[MATCH]", "Lobby scout overlay enabled.", "#00C8FF");
+            UpdateRejoinFixUi();
+        }
+
+        private void ChkMultiQueueOverlay_Changed(object sender, RoutedEventArgs e)
+        {
+            if (!_mainWindowInitialized) return;
+            _multiQueueOverlayEnabled = ChkMultiQueueOverlay.IsChecked == true;
+            App.SaveMultiQueueOverlayEnabled(_multiQueueOverlayEnabled);
+            UpdateDualQueueOverlay();
+            AppendLog("[MATCH]", $"Multi Queue overlay {(_multiQueueOverlayEnabled ? "enabled" : "disabled")}.",
+                _multiQueueOverlayEnabled ? "#00C8FF" : "#C8D8E8");
+            UpdateRejoinFixUi();
+        }
+
+        private void ChkLobbyScoutOverlay_Unchecked(object sender, RoutedEventArgs e)
+        {
+            _lobbyScoutOverlayEnabled = false;
+            if (!_mainWindowInitialized) return;
+            App.SaveLobbyScoutOverlayEnabled(false);
+            CloseComponentOverlay(ref _lobbyScoutOverlay);
+            AppendLog("[MATCH]", "Lobby scout overlay disabled.", "#C8D8E8");
+            UpdateRejoinFixUi();
         }
 
         private static void CloseComponentOverlay(ref GameNetworkStatsOverlayWindow? overlay)
@@ -1868,6 +2134,7 @@ namespace HaloToolbox
                 _combinedNetworkSessionOverlayEnabled,
                 _combinedNetworkSessionObsOnly,
                 null);
+            SetPreviewState(MultiQueuePreviewCard, MultiQueuePreviewStateText, _multiQueueOverlayEnabled, false, null);
         }
 
         private static void SetPreviewState(
@@ -1915,6 +2182,7 @@ namespace HaloToolbox
                 EnsureGameNetworkStatsOverlay();
 
             foreach (var overlay in AllGameOverlays()) overlay.SetMoveMode(_networkStatsOverlayMoveEnabled);
+            UpdateDualQueueOverlay();
             if (_networkStatsOverlayMoveEnabled)
                 ShowOverlayRepositionHelp();
             else
@@ -3443,6 +3711,8 @@ echo All tasks complete.
             bool hasPlayerVisibleOverlay =
                 (_networkStatsOverlayEnabled && !_networkStatsObsOnly) ||
                 (_matchmakingWaitOverlayEnabled && !_matchmakingWaitObsOnly) ||
+                _lobbyScoutOverlayEnabled ||
+                _multiQueueOverlayEnabled ||
                 (_obsBrowserOverlaySessionStatsEnabled && !_sessionStatsObsOnly) ||
                 (_combinedNetworkSessionOverlayEnabled && !_combinedNetworkSessionObsOnly);
             BtnNetworkStatsOverlayMove.Visibility =
@@ -5488,7 +5758,15 @@ try {{
             UpdateRejoinFixUi();
         }
 
-        private async void BtnRejoinFix_Click(object sender, RoutedEventArgs e)
+        private async void BtnRejoinFix_Click(object sender, RoutedEventArgs e) => await ToggleRejoinFixAsync();
+
+        // QUEUE with the proxy off: the same start as START PROXY, the relaunch as Administrator included.
+        private async Task StartRejoinFixForQueueAsync()
+        {
+            if (!_rejoinProxy.IsRunning && BtnRejoinFix.IsEnabled) await ToggleRejoinFixAsync();
+        }
+
+        private async Task ToggleRejoinFixAsync()
         {
             BtnRejoinFix.IsEnabled = false;
             HomeProxyToggleButton.IsEnabled = false;
@@ -6515,6 +6793,7 @@ try {{
 
             StatsLoadGamertag();
             StatsLoadPersistentCache();
+            StatsLoadLobbyNames();
             StatsRefreshLifetimeUI();
             StatsLoadSpartanToken();
 
@@ -7280,6 +7559,7 @@ try {{
             long kills, deaths;
             Dictionary<string, int> medals;
             ObsPostGameRecap? recap;
+            List<StatsPlayerRow> lobbyRows;
             lock (_statsLock)
             {
                 wins = _statsSession.Wins;
@@ -7290,6 +7570,7 @@ try {{
                 bestSpree = _statsSession.BestSpree;
                 medals = new Dictionary<string, int>(_statsSession.MultikillCounts, StringComparer.OrdinalIgnoreCase);
                 recap = _postGameRecap;
+                lobbyRows = _lobbyScoutRows;
             }
 
             double kd = deaths > 0 ? (double)kills / deaths : kills;
@@ -7310,6 +7591,29 @@ try {{
                 TxtRejoinFirewallStatus.Foreground is SolidColorBrush firewallStatusBrush
                     ? firewallStatusBrush.Color.ToString()
                     : "";
+
+            // While the lobby screen reads "Connecting session" the game already
+            // trickles packets to the match server (under 20 a second on
+            // captures). A gameplay-level rate means it has left that screen.
+            bool lobbyGameConnected =
+                DateTime.UtcNow - _lastNetworkTrafficSnapshotAtUtc < TimeSpan.FromSeconds(5) &&
+                ((_lastNetworkTrafficSnapshot?.UploadPacketsPerSecond ?? 0) >= 30 ||
+                 (_lastNetworkTrafficSnapshot?.DownloadPacketsPerSecond ?? 0) >= 30);
+            if (lobbyGameConnected ||
+                (_lobbyScoutMatchFoundUtc is DateTime foundUtc &&
+                 DateTime.UtcNow - foundUtc > TimeSpan.FromMinutes(5)))
+            {
+                if (_lobbyScoutSearchActive)
+                {
+                    RejoinFixDiagnostics.Info(
+                        "lobby-scout",
+                        lobbyGameConnected
+                            ? $"Game connected (up {_lastNetworkTrafficSnapshot?.UploadPacketsPerSecond:0}/s, down {_lastNetworkTrafficSnapshot?.DownloadPacketsPerSecond:0}/s); panel hidden."
+                            : "No connect seen 5 minutes after match found; panel hidden.");
+                }
+                _lobbyScoutSearchActive = false;
+                _lobbyScoutMatchFoundUtc = null;
+            }
 
             return new ObsOverlaySnapshot(
                 ShowSessionStats: _obsBrowserOverlaySessionStatsEnabled,
@@ -7368,7 +7672,22 @@ try {{
                 OverlayPlacements: _componentOverlayRelativePlacements.ToDictionary(
                     pair => pair.Key,
                     pair => new ObsOverlayPlacement(pair.Value.X, pair.Value.Y, pair.Value.Width, pair.Value.Height),
-                    StringComparer.OrdinalIgnoreCase));
+                    StringComparer.OrdinalIgnoreCase),
+                ShowLobbyScout: _lobbyScoutOverlayEnabled && _lobbyScoutSearchActive,
+                LobbyGameConnected: lobbyGameConnected,
+                LobbySearchId: _lobbyScoutSearchId,
+                LobbyPlayers: _lobbyScoutOverlayEnabled
+                    ? lobbyRows.Select(row => new ObsLobbyPlayer(
+                        row.Xuid,
+                        row.Gamertag,
+                        row.SquadLabel,
+                        row.BestServer,
+                        row.KD,
+                        row.SkillPercentile,
+                        row.IsMe,
+                        IsHomeServer: !string.IsNullOrWhiteSpace(row.BestServer) &&
+                            row.BestServer.Equals(serverLabel, StringComparison.OrdinalIgnoreCase))).ToList()
+                    : null);
         }
 
         // ══════════════════════════════════════════════════════════════════════
@@ -7943,6 +8262,11 @@ try {{
                 .ToList();
 
             StatsFillMissingSkillPercentilesFromSquads(rows);
+
+            lock (_statsLock)
+            {
+                _lobbyScoutRows = rows;
+            }
 
             if (rows.Count > 0)
             {

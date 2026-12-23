@@ -28,6 +28,7 @@ public partial class DollyTrackOverlayWindow : Window
     private readonly Func<DollyTrackSnapshot?> _snapshotProvider;
     private readonly DispatcherTimer _renderTimer;
     private int? _preferredProcessId;
+    private readonly MccWindowCache _gameWindow = new(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(1));
 
     public DollyTrackOverlayWindow(Func<DollyTrackSnapshot?> snapshotProvider)
     {
@@ -42,6 +43,8 @@ public partial class DollyTrackOverlayWindow : Window
 
     public void SetPreferredProcessId(int? processId)
     {
+        if (_preferredProcessId != processId)
+            _gameWindow.Reset();
         _preferredProcessId = processId;
         FollowGameWindow();
     }
@@ -73,7 +76,7 @@ public partial class DollyTrackOverlayWindow : Window
 
     private bool FollowGameWindow()
     {
-        var hwnd = FindMccWindow(_preferredProcessId);
+        var hwnd = _gameWindow.Get(() => FindMccWindow(_preferredProcessId));
         if (hwnd == IntPtr.Zero || !GetClientRect(hwnd, out var clientRect))
         {
             Visibility = Visibility.Collapsed;
@@ -111,18 +114,14 @@ public partial class DollyTrackOverlayWindow : Window
                 return preferred;
         }
 
-        foreach (var process in MccProcessLocator.GetRuntimeProcesses(App.LoadMccInstallationPath()))
+        foreach (var info in MccProcessTracker.GetProcesses())
         {
-            try
-            {
-                var hwnd = FindWindowForProcessId(process.Id);
-                if (hwnd != IntPtr.Zero)
-                    return hwnd;
-            }
-            finally
-            {
-                process.Dispose();
-            }
+            if (info.Id == preferredProcessId)
+                continue; // already searched above
+
+            var hwnd = FindWindowForProcessId(info.Id);
+            if (hwnd != IntPtr.Zero)
+                return hwnd;
         }
 
         return IntPtr.Zero;

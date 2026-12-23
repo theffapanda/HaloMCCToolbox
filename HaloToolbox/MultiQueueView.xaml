@@ -1,0 +1,187 @@
+<UserControl x:Class="HaloToolbox.MultiQueueView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             FontFamily="Consolas">
+    <UserControl.Resources>
+        <!-- A row or column heading that ticks everything under it. -->
+        <Style x:Key="HeadingButton" TargetType="Button">
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="Transparent" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center"/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <!-- A bare icon that is lit while on. -->
+        <Style x:Key="IconToggle" TargetType="ToggleButton">
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="FontFamily" Value="Segoe MDL2 Assets"/>
+            <Setter Property="FontSize" Value="15"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="Bd" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" CornerRadius="3" Width="22" Height="22">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource ComboHoverBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsChecked" Value="True">
+                    <Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <!-- Picks which queue's modes are shown. -->
+        <Style x:Key="QueueRow" TargetType="RadioButton">
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="Bd" Background="Transparent" BorderBrush="Transparent" BorderThickness="3,0,0,0" Padding="10,7">
+                            <ContentPresenter/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource ComboHoverBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource ComboSelectedBrush}"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <!-- The title bar of a section: opens and closes it. -->
+        <Style x:Key="SectionHeader" TargetType="ToggleButton">
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource ComboSelectedBrush}"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="Transparent" BorderThickness="1" Padding="14,9">
+                            <DockPanel>
+                                <Path x:Name="Arrow" DockPanel.Dock="Right" Data="M0,7 L7,0 L14,7" Stroke="{DynamicResource AccentBrush}" StrokeThickness="2"
+                                      VerticalAlignment="Center" Margin="14,0,0,0"/>
+                                <ContentPresenter VerticalAlignment="Center"/>
+                            </DockPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="False">
+                                <Setter TargetName="Arrow" Property="Data" Value="M0,0 L7,7 L14,0"/>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+    <ScrollViewer Style="{DynamicResource FlatScrollViewer}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Margin="24" MaxWidth="1040">
+            <DockPanel>
+                <Button x:Name="HelpButton" DockPanel.Dock="Right" Style="{StaticResource HeadingButton}" Content="HOW IT WORKS" VerticalAlignment="Center" Padding="8,4" Click="Help_Click"/>
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="⧉" FontSize="24" Foreground="{DynamicResource AccentBrush}" Margin="0,0,10,0"/>
+                    <TextBlock Text="MULTI QUEUE" FontSize="22" FontWeight="Bold" VerticalAlignment="Center" Foreground="{DynamicResource TextBrush}"/>
+                </StackPanel>
+            </DockPanel>
+            <!-- Floats over the page, so it never pushes the queues down. A click anywhere else closes it. -->
+            <Popup x:Name="HelpPopup" PlacementTarget="{Binding ElementName=HelpButton}" Placement="Left" VerticalOffset="30" HorizontalOffset="100"
+                   StaysOpen="False" AllowsTransparency="True" Closed="Help_Closed">
+            <Border Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource AccentBrush}" BorderThickness="1" CornerRadius="4" Padding="16,14">
+            <StackPanel Width="480">
+                <TextBlock Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap" FontSize="13"
+                           Text="Tick the queues you want and press QUEUE, here or on the overlay. The Toolbox searches them all while MCC waits at its menu. You can also search one of them in MCC yourself: the Toolbox then searches the rest. Without Auto-switch, when it beeps, cancel in MCC and search exactly what it names within 12 seconds. In a party, only the leader needs the Toolbox."/>
+                <TextBlock Margin="0,10,0,0" TextWrapping="Wrap" FontSize="13" Foreground="{DynamicResource MutedBrush}"
+                           Text="Auto-switch (experimental) changes the queue for you. The Toolbox brings MCC to the front, presses its menu keys and reads the screen before it starts a search. Let go of the controls while it works. If a step fails, it beeps and you switch by hand. When a preset in MCC would allow modes you did not tick here, it ticks the right games and modes in CUSTOM. A ranked switch that fails may count as quitting. It is unknown how Easy Anti-Cheat treats key presses sent by a program."/>
+                <TextBlock Margin="0,10,0,0" TextWrapping="Wrap" FontSize="13" Foreground="{DynamicResource MutedBrush}"
+                           Text="QUEUE (experimental) turns all of Multi Queue on and off, here and on the overlay. While on, the Toolbox runs every ticked queue whenever MCC has sat at its menu for 3 seconds, and starts again after each game, each search you cancel, and each time the searches run out. When one finds a match, MCC is switched to that queue and takes the seat. Turn it off before playing campaign, custom games or anything else outside matchmaking. Every match then needs a switch, so joins come a few seconds later than a match MCC finds itself. It is built from a search MCC made before, which the Toolbox keeps, so MCC needs to search once on this PC (start, then cancel), and once more the first time you play in a party. After that it works straight from MCC's menu, in every party, every time. Searching in MCC yourself stops it and works as usual."/>
+                <TextBlock Margin="0,10,0,0" TextWrapping="Wrap" FontSize="13" Foreground="{DynamicResource MutedBrush}"
+                           Text="Presets save as you go: what you tick belongs to the preset that is showing. Click its name to rename it. SAVE AS NEW keeps a copy of these ticks as another preset. The queue you search yourself in MCC uses the modes you picked there."/>
+            </StackPanel>
+            </Border>
+            </Popup>
+            <DockPanel Margin="0,16,0,0">
+                <ToggleButton x:Name="IdleToggle" Height="48" MinWidth="130" Padding="24,0" VerticalAlignment="Top"
+                              Style="{DynamicResource StatsToggleBtn}" Foreground="{DynamicResource TextBrush}"
+                              FontSize="15" FontWeight="Bold" Content="QUEUE" Click="IdleToggle_Click"
+                              ToolTip="Turns Multi Queue on or off (highlighted while on), here or on the overlay.&#x0a;While on, the Toolbox searches every ticked queue whenever MCC has sat at its menu for 3 seconds, and starts again after each game or each search you cancel.&#x0a;When a queue finds a match, MCC is switched to it. Searching in MCC yourself also works: the Toolbox then runs the other ticked queues beside it.&#x0a;The very first time on this PC, search once in MCC (start, then cancel), and once in a party; never again after that. Turn it off before playing anything else, such as campaign or custom games."/>
+                <StackPanel DockPanel.Dock="Right" VerticalAlignment="Top" Margin="18,1,0,0">
+                    <CheckBox x:Name="AutoSwitchBox" Style="{DynamicResource MapCheckBox}"
+                              Click="AutoSwitch_Click" Content="Auto-switch"
+                              ToolTip="Experimental. Presses MCC's menu keys for you, so let go of the controls while it works.&#x0a;A ranked switch that fails may count as quitting. It is unknown how Easy Anti-Cheat treats this."/>
+                    <!-- The match found sound, as wide as the tick box above: the speaker mutes it, and the slider is only there while it is on. -->
+                    <DockPanel Margin="0,5,0,0" Height="22">
+                        <ToggleButton x:Name="SoundBox" DockPanel.Dock="Left" Style="{StaticResource IconToggle}" Click="Sound_Click" AutomationProperties.Name="Match found sound"/>
+                        <Slider x:Name="SoundSlider" Minimum="0" Maximum="100" SmallChange="5" LargeChange="20" Margin="6,0,0,0" VerticalAlignment="Center"
+                                ValueChanged="SoundSlider_ValueChanged" AutomationProperties.Name="Match found sound volume"/>
+                    </DockPanel>
+                </StackPanel>
+                <TextBlock x:Name="StatusText" Margin="18,6,0,0" MinHeight="42" TextWrapping="Wrap" FontSize="13"
+                           Foreground="{DynamicResource TextBrush}" Text="Off."/>
+            </DockPanel>
+
+
+            <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="4" Margin="0,16,0,0" Padding="14,12,14,2">
+                <StackPanel>
+                    <WrapPanel x:Name="SectionSwitches" HorizontalAlignment="Center" Margin="0,0,0,12"/>
+                    <StackPanel x:Name="SectionList"/>
+                </StackPanel>
+            </Border>
+
+            <StackPanel x:Name="LivePanel" Margin="0,22,0,0" Visibility="Collapsed">
+                <TextBlock Text="LIVE FROM XBOX" FontWeight="Bold" Foreground="{DynamicResource MutedBrush}"/>
+                <StackPanel x:Name="LiveRows"/>
+                <TextBlock x:Name="MatchesText" Margin="0,14,0,0" TextWrapping="Wrap" Foreground="{DynamicResource TextBrush}"/>
+            </StackPanel>
+
+            <!-- Part of the page, so it scrolls with it: no list with a scrollbar of its own. -->
+            <StackPanel Margin="0,22,0,0">
+                <TextBlock Text="MATCH HISTORY" FontWeight="Bold" Foreground="{DynamicResource MutedBrush}"/>
+                <TextBlock x:Name="HistoryEmpty" Margin="0,8,0,0" TextWrapping="Wrap" FontSize="13" Foreground="{DynamicResource MutedBrush}"
+                           Text="Nothing yet. Every match found while QUEUE or a search beside MCC is running is listed here, with the game and modes it can be and the server. It starts empty each time the Toolbox opens."/>
+                <Grid x:Name="HistoryGrid" Margin="0,8,0,0" Visibility="Collapsed">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto" MaxWidth="280"/>
+                    </Grid.ColumnDefinitions>
+                </Grid>
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

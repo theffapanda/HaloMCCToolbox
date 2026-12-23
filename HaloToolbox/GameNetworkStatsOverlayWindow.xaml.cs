@@ -39,6 +39,7 @@ public partial class GameNetworkStatsOverlayWindow : Window
 
     private readonly DispatcherTimer _positionTimer;
     private int? _preferredProcessId;
+    private readonly MccWindowCache _gameWindow = new(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(1));
     private Point? _manualOffset;
     private Size? _manualSize;
     private bool _manualPlacementIsRelative;
@@ -76,6 +77,7 @@ public partial class GameNetworkStatsOverlayWindow : Window
             ? placement.Size
             : null;
         _manualPlacementIsRelative = placement.IsRelative;
+        ApplyLobbyDefaultPlacement();
         if (_manualSize.HasValue && !_manualPlacementIsRelative)
         {
             Width = Math.Max(MinWidth, _manualSize.Value.Width);
@@ -120,6 +122,8 @@ public partial class GameNetworkStatsOverlayWindow : Window
     {
         FollowGameWindow();
         RefreshTimeSensitiveDisplay();
+        if (_component == "lobby")
+            RenderLobby(_lastSnapshot);
     }
 
     public void UpdateStats(NetworkStatsSnapshot snapshot)
@@ -151,6 +155,8 @@ public partial class GameNetworkStatsOverlayWindow : Window
 
     public void SetPreferredProcessId(int? processId)
     {
+        if (_preferredProcessId != processId)
+            _gameWindow.Reset();
         _preferredProcessId = processId;
         FollowGameWindow();
     }
@@ -173,6 +179,8 @@ public partial class GameNetworkStatsOverlayWindow : Window
         OverlayRoot.BorderBrush = enabled ? Brush("#CC00C8FF") : Brushes.Transparent;
         ConfigureVisualStyle();
         ApplyWindowInteractionMode();
+        if (_component == "lobby")
+            RenderLobby(_lastSnapshot);
     }
 
     internal void SetVisualStyle(GameOverlayVisualStyle visualStyle)
@@ -201,6 +209,7 @@ public partial class GameNetworkStatsOverlayWindow : Window
         {
             "network" => (430, 164, 360, 142),
             "combined" => (516, 110, 430, 96),
+            "lobby" => (583, 364, 200, 125),
             "wait" when _visualStyle == GameOverlayVisualStyle.Modern => (360, 148, 300, 148),
             "wait" => (360, 112, 300, 96),
             "session" when _visualStyle == GameOverlayVisualStyle.Modern => (340, 160, 310, 145),
@@ -227,6 +236,7 @@ public partial class GameNetworkStatsOverlayWindow : Window
         WaitPanel.Visibility = _component == "wait" ? Visibility.Visible : Visibility.Collapsed;
         SessionPanel.Visibility = _component == "session" ? Visibility.Visible : Visibility.Collapsed;
         RecapPanel.Visibility = Visibility.Collapsed;
+        LobbyPanel.Visibility = Visibility.Collapsed;
     }
 
     private void ConfigureVisualStyle()
@@ -269,6 +279,9 @@ public partial class GameNetworkStatsOverlayWindow : Window
                 break;
             case "session":
                 RenderSession(snapshot);
+                break;
+            case "lobby":
+                RenderLobby(snapshot);
                 break;
         }
     }
@@ -758,7 +771,7 @@ public partial class GameNetworkStatsOverlayWindow : Window
         var horizontalGuides = new List<int>();
         var verticalGuides = new List<int>();
 
-        var gameWindow = FindMccWindow(_preferredProcessId);
+        var gameWindow = FindGameWindow();
         if (gameWindow != IntPtr.Zero && GetWindowRect(gameWindow, out var gameRect))
         {
             horizontalGuides.Add(gameRect.Left);
@@ -869,7 +882,7 @@ public partial class GameNetworkStatsOverlayWindow : Window
 
     private void ConstrainToGameWindow(ref WindowRect rect)
     {
-        var gameWindow = FindMccWindow(_preferredProcessId);
+        var gameWindow = FindGameWindow();
         if (gameWindow == IntPtr.Zero || !GetWindowRect(gameWindow, out var gameRect))
             return;
 
@@ -938,8 +951,8 @@ public partial class GameNetworkStatsOverlayWindow : Window
         if (_isUserEditingPlacement)
             return;
 
-        var hwnd = FindMccWindow(_preferredProcessId);
-        if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out var rect))
+        var hwnd = FindGameWindow();
+        if (hwnd == IntPtr.Zero || !GetGameRect(hwnd, out var rect))
         {
             // MCC can briefly fail window enumeration while changing menus,
             // focus, or presentation state. Preserve the last valid overlay
@@ -1190,8 +1203,8 @@ public partial class GameNetworkStatsOverlayWindow : Window
 
     private void SaveCurrentManualPlacement()
     {
-        var hwnd = FindMccWindow(_preferredProcessId);
-        if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out var rect))
+        var hwnd = FindGameWindow();
+        if (hwnd == IntPtr.Zero || !GetGameRect(hwnd, out var rect))
             return;
 
         var overlayHandle = new WindowInteropHelper(this).Handle;
@@ -1356,6 +1369,8 @@ public partial class GameNetworkStatsOverlayWindow : Window
         return new Rect(topLeft, bottomRight);
     }
 
+    private IntPtr FindGameWindow() => _gameWindow.Get(() => FindMccWindow(_preferredProcessId));
+
     private static IntPtr FindMccWindow(int? preferredProcessId)
     {
         if (preferredProcessId.HasValue)
@@ -1379,25 +1394,25 @@ public partial class GameNetworkStatsOverlayWindow : Window
                 return hwnd;
         }
 
-        foreach (var process in MccProcessLocator.GetRuntimeProcesses(App.LoadMccInstallationPath()))
+        foreach (var info in MccProcessTracker.GetProcesses())
         {
+            if (info.Id == preferredProcessId)
+                continue; // already searched above
+
             try
             {
+                using var process = Process.GetProcessById(info.Id);
                 if (process.MainWindowHandle != IntPtr.Zero)
                     return process.MainWindowHandle;
-
-                var hwnd = FindWindowForProcessId(process.Id);
-                if (hwnd != IntPtr.Zero)
-                    return hwnd;
             }
             catch
             {
-                // Process may exit while enumerating.
+                // Process may have exited since the cached scan.
             }
-            finally
-            {
-                process.Dispose();
-            }
+
+            var hwnd = FindWindowForProcessId(info.Id);
+            if (hwnd != IntPtr.Zero)
+                return hwnd;
         }
 
         return IntPtr.Zero;

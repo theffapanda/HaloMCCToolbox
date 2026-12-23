@@ -15,6 +15,11 @@ internal static class RejoinFixPaths
     public static string LastGameServerFile => Path.Combine(RootDirectory, "last-game-server.json");
     public static string LastMatchmakingPingsFile => Path.Combine(RootDirectory, "last-matchmaking-pings.json");
     public static string LastSmartMatchTicketFile => Path.Combine(RootDirectory, "last-smartmatch-ticket.json");
+    public static string DualQueueLogFile => Path.Combine(RootDirectory, "dual-queue.log");
+    public static string DualQueueLearnedFile(string queue) => Path.Combine(RootDirectory, $"dual-queue-{queue}.json");
+    public static string MenuSwitchPicturesDirectory => Path.Combine(RootDirectory, "menu-switch");
+    public static string MultiQueueOptionsFile => Path.Combine(RootDirectory, "multi-queue-options.json");
+    public static string DualQueueSelectionFile => Path.Combine(RootDirectory, "dual-queue-selection.txt");
     public static string SmartMatchAuthFile => Path.Combine(RootDirectory, "smartmatch-auth.dat");
     public static string LastMatchTicketSessionDocumentFile => Path.Combine(RootDirectory, "last-match-ticket-session-document.json");
     public static string LastMatchmakingSessionDocumentFile => Path.Combine(RootDirectory, "last-matchmaking-session-document.json");
@@ -61,6 +66,17 @@ internal static class RejoinFixDiagnostics
             RejoinFixPaths.EnsureRootDirectory();
 
             var line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [{level}] [{category}] {message}";
+            // The recent log keeps too few lines to cover a whole double-queue attempt.
+            if (category is "dual-queue" or "lobby-scout" or "restore")
+            {
+                try
+                {
+                    var history = new FileInfo(RejoinFixPaths.DualQueueLogFile);
+                    if (history.Exists && history.Length > 1_000_000) history.Delete();
+                    File.AppendAllText(history.FullName, line + Environment.NewLine);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
             List<string> lines;
             try
             {

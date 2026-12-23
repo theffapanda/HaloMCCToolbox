@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../HaloToolbox/DualQueue.cs" Link="DualQueue.cs" />
+    <Compile Include="../../HaloToolbox/MccMenuText.cs" Link="MccMenuText.cs" />
+    <Compile Include="../../HaloToolbox/MultiQueueOptions.cs" Link="MultiQueueOptions.cs" />
+    <Compile Include="../../HaloToolbox/MccMenuWalk.cs" Link="MccMenuWalk.cs" />
+    <Compile Include="../../HaloToolbox/MatchSound.cs" Link="MatchSound.cs" />
+  </ItemGroup>
+</Project>

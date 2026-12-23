@@ -378,13 +378,7 @@ public sealed class GameServerConnectionMonitor : IDisposable
     {
         try
         {
-            var processes = MccProcessLocator.GetRuntimeProcesses(App.LoadMccInstallationPath()).ToArray();
-            try { return processes.Select(process => process.Id).ToHashSet(); }
-            finally
-            {
-                foreach (var process in processes)
-                    process.Dispose();
-            }
+            return MccProcessTracker.GetProcesses().Select(process => process.Id).ToHashSet();
         }
         catch
         {

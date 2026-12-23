@@ -403,6 +403,12 @@
                 </Grid>
             </Border>
 
+            <Border x:Name="LobbyPanel" Grid.Row="1" Visibility="Collapsed">
+                <Viewbox Stretch="Fill">
+                    <Canvas x:Name="LobbyCanvas" Width="583" Height="364" Background="#F00C141C"/>
+                </Viewbox>
+            </Border>
+
             <Border x:Name="SessionPanel" Grid.Row="1" Style="{StaticResource OverlayCard}" Visibility="Collapsed">
                 <Grid>
                 <Viewbox x:Name="SessionClassicLayout"

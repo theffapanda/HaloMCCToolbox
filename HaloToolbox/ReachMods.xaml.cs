@@ -36,7 +36,7 @@ public partial class ReachMods : UserControl, IDisposable
 
     private async void BtnArm_Click(object sender, RoutedEventArgs e)
     {
-        var process = H3MemorySession.FindMccProcess();
+        var process = H3MemorySession.FindMccProcess(TimeSpan.Zero);
         if (process is null)
         {
             SetDetail("MCC is not running. Start MCC with anti-cheat disabled and stop at the main menu.", true);
@@ -118,9 +118,13 @@ public partial class ReachMods : UserControl, IDisposable
         Process? process = null;
         try { process = H3MemorySession.FindMccProcess(); } catch { }
 
-        var running = process is { HasExited: false };
-        SetPill(TxtMccStatus, running ? $"MCC: PID {process!.Id}" : "MCC: NOT RUNNING", running);
-        var eac = running && H3MemorySession.IsEasyAntiCheatLikelyLoaded(process!);
+        bool running, eac;
+        using (process)
+        {
+            running = process is { HasExited: false };
+            SetPill(TxtMccStatus, running ? $"MCC: PID {process!.Id}" : "MCC: NOT RUNNING", running);
+            eac = running && H3MemorySession.IsEasyAntiCheatLikelyLoaded(process!);
+        }
         SetPill(TxtEacStatus, eac ? "EAC: DETECTED" : running ? "EAC: NOT DETECTED" : "EAC: UNKNOWN", running && !eac);
 
         var state = _session.ReadState();
