@@ -228,6 +228,7 @@ namespace HaloToolbox
         private Theater? _theaterTab;
         private Playlists? _playlistsTab;
         private Vpn? _vpnTab;
+        private NetworkTestView? _networkTestTab;
         private PlayerProfileView? _playerProfileTab;
         private BanChecker? _banCheckerTab;
         private MatchHistory? _matchHistoryTab;
@@ -455,6 +456,10 @@ namespace HaloToolbox
             ShowToolsPage(ToolsPage.Home, selectToolsSection: false);
             SyncSidebarSelection(MainTabs.SelectedItem as TabItem ?? ToolsSection);
             AppendLog("[INFO]", "Halo MCC Toolbox started. Made by The FFA Panda.", "#00C8FF");
+            AppendLog("[INFO]", $"Version {MatchmakingTrace.VersionLabel}.", "#00C8FF");
+            MatchmakingTrace.Enabled = App.LoadSetupPreference("AdvancedLogging");
+            MatchmakingTrace.SessionStart(MccInstallationLabel);
+            StartXboxRouteRescue();
             ContentRendered += MainWindow_ContentRendered;
             _obsBrowserOverlayEnabled = App.LoadObsBrowserOverlayEnabled();
             _obsBrowserOverlaySessionStatsEnabled = App.LoadObsBrowserOverlaySessionStatsEnabled();
@@ -494,6 +499,7 @@ namespace HaloToolbox
                     StatsMatchmakingWaitLabel.Text = "";
                     PublishObsOverlaySnapshot();
                     AppendLog("[REJOIN]", "Captured matchmaking session and saved it to Toolbox appdata.", "#00C8FF");
+                    MatchmakingTrace.MatchFound();
                     UpdateRejoinFixUi();
                     HoldSteamFirewallPausedForActiveMatch("match session captured");
                 });
@@ -593,6 +599,7 @@ namespace HaloToolbox
             _rejoinProxy.OnRequestCaptured += (_, entry) =>
                 Dispatcher.InvokeAsync(() =>
                 {
+                    MatchmakingTrace.ToolboxAction(entry);
                     HandleSteamFirewallAutoSignal(entry);
                 });
             _rejoinProxy.BanSpartanTokenChanged += (_, _) =>
@@ -890,6 +897,7 @@ namespace HaloToolbox
                 "Theater" => TheaterSection,
                 "Downpatch" => DownpatchSection,
                 "Report" => ReportSection,
+                "NetworkTest" => NetworkTestSection,
                 "Log" => LogSection,
                 "About" => AboutSection,
                 _ => null
@@ -1012,6 +1020,7 @@ namespace HaloToolbox
                 : ReferenceEquals(selectedTab, DownpatchSection) ? SidebarDownpatchButton
                 : ReferenceEquals(selectedTab, TheaterSection) ? SidebarTheaterButton
                 : ReferenceEquals(selectedTab, ReportSection) ? SidebarReportButton
+                : ReferenceEquals(selectedTab, NetworkTestSection) ? SidebarNetworkTestButton
                 : ReferenceEquals(selectedTab, LogSection) ? SidebarLogButton
                 : ReferenceEquals(selectedTab, AboutSection) ? SidebarAboutButton
                 : null;
@@ -1180,6 +1189,46 @@ namespace HaloToolbox
             return _playerProfileTab;
         }
 
+        private string MccInstallationLabel => IsMicrosoftStoreInstallation ? "MCC from the Microsoft Store" : "MCC from Steam";
+
+        private NetworkTestView EnsureNetworkTestTab()
+        {
+            if (_networkTestTab is not null)
+                return _networkTestTab;
+
+            _networkTestTab = new NetworkTestView(DescribeToolboxNetworkState, SetAdvancedLogging, SetXboxRouteDetourByHandAsync, () => XboxRouteSummary);
+            NetworkTestHost.Content = _networkTestTab;
+            return _networkTestTab;
+        }
+
+        /// <summary>The "Advanced logging" box: turns the matchmaking trace on or off and remembers the choice.</summary>
+        private void SetAdvancedLogging(bool enabled)
+        {
+            if (MatchmakingTrace.Enabled == enabled)
+                return;
+
+            if (!enabled)
+                MatchmakingTrace.Write("toolbox", "Advanced logging turned off.");
+            MatchmakingTrace.Enabled = enabled;
+            App.SaveSetupPreference("AdvancedLogging", enabled);
+            if (enabled)
+                MatchmakingTrace.SessionStart($"Advanced logging turned on. {MccInstallationLabel}");
+            AppendLog("[INFO]", enabled
+                ? "Advanced logging is on. The matchmaking trace goes into EXPORT LOGS."
+                : "Advanced logging is off.", "#00C8FF");
+        }
+
+        /// <summary>What the Toolbox itself is doing to MCC's traffic, for the export and the Network Test tab.</summary>
+        private string[] DescribeToolboxNetworkState() =>
+        [
+            $"Rejoin Fix proxy: {(_rejoinProxy.IsRunning ? $"running on 127.0.0.1:{_rejoinProxy.Port}" : "not running")}",
+            $"MCC port block (UDP 3478 and 4379): {_steamFirewallUiState} ({DescribeFirewallMode()})",
+            $"MCC running: {(TryGetMccProcessId() is null ? "no" : "yes")}",
+            $"UDP watcher: {(_gameServerConnectionMonitor.IsRunning ? "running" : "not running")}",
+            $"Advanced logging: {(MatchmakingTrace.Enabled ? "on" : "off")}",
+            XboxRouteStateLine,
+        ];
+
         private async Task<PlayerProfile> FetchPlayerProfileAsync(string target)
         {
             if (!_rejoinProxy.TryGetLatestBanSpartanToken(out var token, out _, out _))
@@ -1247,6 +1296,8 @@ namespace HaloToolbox
             }
             else if (ReferenceEquals(selectedTab, MatchHistorySection))
                 EnsureMatchHistoryTab();
+            else if (ReferenceEquals(selectedTab, NetworkTestSection))
+                EnsureNetworkTestTab();
             else if (ReferenceEquals(selectedTab, PlayerProfileSection))
                 EnsurePlayerProfileTab();
             else if (ReferenceEquals(selectedTab, BanCheckerSection))
@@ -1429,6 +1480,7 @@ namespace HaloToolbox
             ("Downpatch", DownpatchSection, ShowDownpatchSection),
             ("Report", ReportSection, ShowReportSection),
             ("Fixes", SidebarFixesButton, ShowFixesSection),
+            ("NetworkTest", NetworkTestSection, ShowNetworkTestSection),
             ("Log", LogSection, ShowLogSection),
         ];
 
@@ -2564,6 +2616,11 @@ namespace HaloToolbox
                     AppendManifestInclude(manifest, "toolbox/session_log.txt", sessionLog.Length, exportTime, "current session log");
                     AppendLog("[ZIP]", "toolbox/session_log.txt", "#C8D8E8");
 
+                    var environment = MatchmakingTrace.BuildEnvironmentReport(DescribeToolboxNetworkState());
+                    AddTextEntry(zip, "toolbox/environment.txt", environment);
+                    AppendManifestInclude(manifest, "toolbox/environment.txt", environment.Length, exportTime, "collected at export");
+                    AppendLog("[ZIP]", "toolbox/environment.txt", "#C8D8E8");
+
                     foreach (var file in RejoinFixPaths.GetExportFiles())
                     {
                         try
@@ -2694,6 +2751,7 @@ namespace HaloToolbox
                 "- Toolbox Local/Roaming AppData, including WebView2 logins and Rejoin Fix files\n" +
                 "- Toolbox registry settings\n" +
                 "- Toolbox firewall rules and proxy certificate\n" +
+                "- The Xbox connection fix (its hosts-file line and port forward)\n" +
                 "- Legacy stats cache/token files saved beside the app\n\n" +
                 "It will not delete MCC clips, maps, screenshots, or game files.\n\nContinue?",
                 "Remove Toolbox Traces -- Halo MCC Toolbox",
@@ -2747,6 +2805,7 @@ namespace HaloToolbox
             _gameServerConnectionMonitor.Stop();
             _networkStatsMonitor.Stop();
             _steamFirewallAutoTimer.Stop();
+            StopXboxRouteRescueForCleanup();
 
             if (_rejoinProxy.IsRunning)
             {
@@ -2763,7 +2822,7 @@ namespace HaloToolbox
                 AppendLog("[CLEAN]", removal, "#C8D8E8");
 
             if (elevatedRemovals.Count == 0)
-                AppendLog("[CLEAN]", "No elevated firewall, WinHTTP proxy, or certificate traces were found.", "#4A5A6A");
+                AppendLog("[CLEAN]", "No elevated firewall, WinHTTP proxy, certificate, or Xbox connection fix traces were found.", "#4A5A6A");
 
             DeleteRegistrySubKeyTree(Registry.CurrentUser, ToolboxRegistryPath, "HKCU\\" + ToolboxRegistryPath);
 
@@ -2828,6 +2887,7 @@ if ($winHttp -match '127\.0\.0\.1:(?:8888|19999)') {{
     & netsh winhttp reset proxy | Out-Null
     $removed.Add(""Reset WinHTTP proxy: {RejoinFixProxyAddress}"")
 }}
+{XboxRouteRescue.TraceCleanupSteps}
 
 $removed | Set-Content -LiteralPath {QuotePowerShellString(resultPath)} -Encoding UTF8
 exit 0";
@@ -3101,6 +3161,7 @@ exit 0";
         {
             manifest.AppendLine("HALO MCC TOOLBOX -- DIAGNOSTICS EXPORT");
             manifest.AppendLine($"Generated: {exportTime:yyyy-MM-dd HH:mm:ss}");
+            manifest.AppendLine($"Toolbox version: {MatchmakingTrace.VersionLabel}");
             manifest.AppendLine($"Configured MCC Path: {mccPath}");
             manifest.AppendLine($"Per-file size cap: {FormatSize(MaxDiagnosticExportBytes)}");
             manifest.AppendLine();
@@ -4526,9 +4587,31 @@ echo All tasks complete.
         private void SetSteamFirewallRuntimeState(SteamFirewallState state)
         {
             _steamFirewallUiState = state;
+            MatchmakingTrace.SetFirewall(
+                state switch
+                {
+                    SteamFirewallState.Enabled => "ON",
+                    SteamFirewallState.Disabled => "OFF",
+                    _ => state.ToString().ToUpperInvariant(),
+                },
+                DescribeFirewallMode());
             if (SteamFirewallFeatureEnabled)
                 UpdateSteamFirewallUi(state);
             UpdateRejoinFirewallStatus();
+        }
+
+        /// <summary>Why the port block is in its current state, for the matchmaking trace and the export.</summary>
+        private string DescribeFirewallMode()
+        {
+            if (_steamFirewallAutoSuspendedForCrashRestore)
+                return "Matchmaking mode, suspended for crash restore";
+            if (_steamFirewallAutoEnabled)
+                return _steamFirewallAutoPaused
+                    ? "Matchmaking mode, lifted for a search"
+                    : "Matchmaking mode, not lifted";
+            if (_rejoinCampaignFirewallEnabled || _rejoinCampaignFirewallApplying)
+                return "Campaign mode";
+            return "no automatic mode";
         }
 
         private void SetRejoinFirewallCheckbox(CheckBox checkBox, bool isChecked)

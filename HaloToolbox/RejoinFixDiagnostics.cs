@@ -26,6 +26,9 @@ internal static class RejoinFixPaths
     public static string BanSpartanTokenFile => Path.Combine(RootDirectory, "ban-spartan-token.dat");
     public static string ProxyRootCertificateFile => Path.Combine(RootDirectory, "proxy-root.pfx");
     public static string RecentLogFile => Path.Combine(RootDirectory, "rejoin-fix.log");
+    public static string MatchmakingTraceFile => Path.Combine(RootDirectory, "matchmaking-trace.log");
+    public static string MatchmakingTracePreviousFile => Path.Combine(RootDirectory, "matchmaking-trace.previous.log");
+    public static string NetworkTestFile => Path.Combine(RootDirectory, "network-test.txt");
 
     public static void EnsureRootDirectory() => Directory.CreateDirectory(RootDirectory);
 
@@ -36,6 +39,9 @@ internal static class RejoinFixPaths
         string[] preferred =
         {
             RecentLogFile,
+            MatchmakingTraceFile,
+            MatchmakingTracePreviousFile,
+            NetworkTestFile,
             LastHandleFile,
             LastMatchSessionFile,
             LastSquadStateFile,

@@ -385,6 +385,7 @@
                                     <CheckBox x:Name="ShowDownpatchSection" Content="Downpatching" Tag="Downpatch" Margin="0,3" Click="SectionVisibility_Click"/>
                                     <CheckBox x:Name="ShowReportSection" Content="Report" Tag="Report" Margin="0,3" Click="SectionVisibility_Click"/>
                                     <CheckBox x:Name="ShowFixesSection" Content="Fixes" Tag="Fixes" Margin="0,3" Click="SectionVisibility_Click"/>
+                                    <CheckBox x:Name="ShowNetworkTestSection" Content="Network Test" Tag="NetworkTest" Margin="0,3" Click="SectionVisibility_Click"/>
                                     <CheckBox x:Name="ShowLogSection" Content="Log" Tag="Log" Margin="0,3" Click="SectionVisibility_Click"/>
                                     <CheckBox x:Name="ShowAboutSection" Content="About" IsChecked="True" IsEnabled="False" Margin="0,3"/>
                                     <Button x:Name="ToggleAllSectionsBtn" Content="HIDE ALL" Margin="0,12,0,0" Padding="8,4"
@@ -712,6 +713,16 @@
                                 <StackPanel Orientation="Horizontal">
                                     <TextBlock Text="✦" Width="22" TextAlignment="Center" VerticalAlignment="Center"/>
                                     <TextBlock Text="FIXES" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </RadioButton>
+                            <RadioButton x:Name="SidebarNetworkTestButton"
+                                         GroupName="MainNavigation" Tag="NetworkTest"
+                                         Visibility="{Binding Visibility, ElementName=NetworkTestSection}"
+                                         Style="{StaticResource SidebarNavButton}"
+                                         Click="SidebarNavigation_Click">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#x21C4;" Width="22" TextAlignment="Center" VerticalAlignment="Center"/>
+                                    <TextBlock Text="NETWORK TEST" VerticalAlignment="Center"/>
                                 </StackPanel>
                             </RadioButton>
                             <RadioButton x:Name="SidebarLogButton"
@@ -3948,6 +3959,13 @@
                     </Grid>
                     </ScrollViewer>
                 </TabItem>
+
+                <TabItem x:Name="NetworkTestSection" Header="&#x21C4;  NETWORK TEST" Style="{StaticResource DarkTabItem}">
+
+                    <ContentControl x:Name="NetworkTestHost"/>
+
+                </TabItem>
+
 
                 <!-- ═══ TAB 8: LOG ═══ -->
                 <TabItem x:Name="LogSection" Header="📋  LOG" Style="{StaticResource DarkTabItem}">

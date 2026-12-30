@@ -14,6 +14,14 @@ public sealed class GameServerConnectionMonitor : IDisposable
     private static readonly TimeSpan ObservationWindow = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan TrafficRateWindow = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan CandidateStaleAfter = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan TraceAnnounceAfter = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan TraceEndAfter = TimeSpan.FromSeconds(20);
+    private const int MaxUntracedObservations = 50_000;
+    private const int MaxTracedEndpoints = 64;
+
+    // Matchmaking trace only. _untraced is guarded by _lock; _traced belongs to the evaluate loop.
+    private readonly List<UdpObservation> _untraced = new();
+    private readonly Dictionary<string, TracedEndpoint> _traced = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly object _lock = new();
     private readonly Queue<UdpObservation> _observations = new();
@@ -172,6 +180,11 @@ public sealed class GameServerConnectionMonitor : IDisposable
             }
 
             var ports = GetMccUdpPorts();
+            if (MatchmakingTrace.Enabled)
+            {
+                try { TraceEndpoints(ports); }
+                catch { }
+            }
             var candidate = EvaluateCandidate(ports);
             var regionLabel = candidate is null
                 ? ""
@@ -207,6 +220,124 @@ public sealed class GameServerConnectionMonitor : IDisposable
         {
             _observations.Enqueue(observation with { SeenAtUtc = now });
             TrimObservations(now);
+            if (MatchmakingTrace.Enabled && _untraced.Count < MaxUntracedObservations)
+                _untraced.Add(observation with { SeenAtUtc = now });
+        }
+    }
+
+    /// <summary>
+    /// Writes every remote endpoint MCC exchanges UDP with to the matchmaking trace,
+    /// including the latency beacons and STUN servers the overlay ignores, and says
+    /// whether each one ever answered. A search that cannot reach its datacenters
+    /// shows up here as endpoints with packets sent and none received.
+    /// </summary>
+    private void TraceEndpoints(IReadOnlySet<int> mccUdpPorts)
+    {
+        List<UdpObservation> fresh;
+        lock (_lock)
+        {
+            fresh = _untraced.ToList();
+            _untraced.Clear();
+        }
+
+        foreach (var observation in fresh)
+        {
+            if (!mccUdpPorts.Contains(observation.LocalPort))
+                continue;
+
+            string key = $"{observation.RemoteIp}:{observation.RemotePort}";
+            if (!_traced.TryGetValue(key, out var endpoint))
+            {
+                if (_traced.Count >= MaxTracedEndpoints)
+                    continue;
+                endpoint = new TracedEndpoint(observation.RemoteIp, observation.RemotePort, observation.SeenAtUtc);
+                _traced[key] = endpoint;
+            }
+
+            endpoint.LastSeenUtc = observation.SeenAtUtc;
+            if (observation.Outbound)
+            {
+                endpoint.PacketsOut++;
+                endpoint.BytesOut += observation.PayloadBytes;
+            }
+            else
+            {
+                endpoint.PacketsIn++;
+                endpoint.BytesIn += observation.PayloadBytes;
+            }
+        }
+
+        var now = DateTime.UtcNow;
+        foreach (var (key, endpoint) in _traced.ToArray())
+        {
+            // Seen live 2026-12-30: at startup MCC pings about thirty Steam relays, which
+            // buried the datacenter lines. A relay is only worth a line if it never answers.
+            if (endpoint.IsSteamRelay)
+            {
+                if (now - endpoint.LastSeenUtc < TraceEndAfter)
+                    continue;
+                _traced.Remove(key);
+                if (endpoint.PacketsIn == 0 && endpoint.PacketsOut >= 3)
+                    MatchmakingTrace.Udp($"Steam relay {endpoint.Describe()} NEVER ANSWERED {endpoint.PacketsOut} packets.");
+                continue;
+            }
+
+            if (!endpoint.Announced && now - endpoint.FirstSeenUtc >= TraceAnnounceAfter)
+            {
+                endpoint.Announced = true;
+                endpoint.ReplyLogged = endpoint.PacketsIn > 0;
+                MatchmakingTrace.Udp(
+                    $"MCC is talking to {endpoint.Describe()}: sent {endpoint.PacketsOut}, received {endpoint.PacketsIn} " +
+                    $"packets in the first {TraceAnnounceAfter.TotalSeconds:0} s" +
+                    (endpoint.PacketsIn == 0 ? " (no reply yet)." : "."));
+            }
+            else if (endpoint.Announced && !endpoint.ReplyLogged && endpoint.PacketsIn > 0)
+            {
+                endpoint.ReplyLogged = true;
+                MatchmakingTrace.Udp(
+                    $"First reply from {endpoint.Describe()} after {(now - endpoint.FirstSeenUtc).TotalSeconds:0} s.");
+            }
+
+            if (now - endpoint.LastSeenUtc < TraceEndAfter)
+                continue;
+
+            _traced.Remove(key);
+            if (endpoint.PacketsOut + endpoint.PacketsIn < 3)
+                continue;
+
+            MatchmakingTrace.Udp(
+                $"Finished with {endpoint.Describe()}: sent {endpoint.PacketsOut} packets ({endpoint.BytesOut} bytes), " +
+                $"received {endpoint.PacketsIn} packets ({endpoint.BytesIn} bytes) over " +
+                $"{(endpoint.LastSeenUtc - endpoint.FirstSeenUtc).TotalSeconds:0} s" +
+                (endpoint.PacketsIn == 0 ? " -- NEVER ANSWERED." : "."));
+        }
+    }
+
+    private sealed class TracedEndpoint(string remoteIp, int remotePort, DateTime firstSeenUtc)
+    {
+        public DateTime FirstSeenUtc { get; } = firstSeenUtc;
+        public DateTime LastSeenUtc = firstSeenUtc;
+        public int PacketsOut;
+        public int PacketsIn;
+        public long BytesOut;
+        public long BytesIn;
+        public bool Announced;
+        public bool ReplyLogged;
+        public bool IsSteamRelay => remotePort is >= 27000 and <= 27200;
+
+        public string Describe()
+        {
+            string region = GameServerRegionResolver.GetCachedOrQueueIpRegion(remoteIp);
+            string kind = remotePort switch
+            {
+                3075 => "PlayFab latency beacon port",
+                3478 => "STUN port",
+                4379 => "Steam peer port",
+                >= 27000 and <= 27200 => "Steam relay port range",
+                >= 30000 and <= 32000 => "game server port range",
+                _ => "other port",
+            };
+            return $"{remoteIp}:{remotePort} ({kind}, {(string.IsNullOrWhiteSpace(region) ? "region not resolved yet" : region)})";
         }
     }
 

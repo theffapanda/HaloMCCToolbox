@@ -1387,6 +1387,7 @@ public class ProxyService : IDisposable
 
         // Stash so OnBeforeResponseAsync can complete it
         e.UserData = entry;
+        MatchmakingTrace.RequestStarted(entry);
     }
 
     /// <summary>Returns true for POST/PUT to known finite matchmaking endpoints.
@@ -3243,6 +3244,29 @@ public class ProxyService : IDisposable
         {
             CaptureMatchActivationRoster(completedEntry, e.HttpClient.Response.StatusCode);
             CaptureBlockedLeaveMatchSnapshot(completedEntry, e.HttpClient.Response.StatusCode);
+
+            // An error's body is the only place Xbox says why it refused. Read it
+            // only when it is a small response of known length, so nothing that
+            // streams is ever buffered.
+            var response = e.HttpClient.Response;
+            if (response.StatusCode >= 400 &&
+                string.IsNullOrEmpty(completedEntry.ResponseBody) &&
+                response.HasBody &&
+                response.ContentLength is > 0 and <= 8192)
+            {
+                try
+                {
+                    string errorBody = await e.GetResponseBodyAsString();
+                    e.SetResponseBodyString(errorBody);
+                    completedEntry.ResponseBody = errorBody;
+                }
+                catch (Exception ex)
+                {
+                    RejoinFixDiagnostics.Warn("capture", $"Could not read an error response body: {ex.Message}");
+                }
+            }
+
+            MatchmakingTrace.ResponseCompleted(completedEntry);
         }
     }
 

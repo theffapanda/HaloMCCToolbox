@@ -1,0 +1,72 @@
+<UserControl x:Class="HaloToolbox.NetworkTestView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Background="{DynamicResource BgBrush}"
+             Foreground="{DynamicResource TextBrush}"
+             FontFamily="Consolas">
+    <Grid Margin="20,14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <StackPanel>
+            <TextBlock Text="NETWORK TEST" FontSize="16" FontWeight="Bold"/>
+            <TextBlock Margin="0,6,0,12" FontSize="10" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap"
+                       Text="Checks this PC's connection to the Xbox services MCC needs before it can search. If MCC sits on &quot;checking for rejoins&quot; or never finds a lobby, run all tests with any VPN off, then again with it on, and compare. The results include your local network addresses and the routers on the route."/>
+        </StackPanel>
+
+        <DockPanel Grid.Row="1">
+            <Button x:Name="CopyButton" DockPanel.Dock="Right" Content="COPY RESULTS" IsEnabled="False"
+                    Style="{StaticResource PrimaryButton}" Padding="12,7" Margin="10,0,0,8" VerticalAlignment="Top"
+                    Click="Copy_Click"/>
+            <WrapPanel x:Name="TestButtons">
+                <Button Content="RUN ALL TESTS" Tag="All" Style="{StaticResource GreenButton}" Padding="14,7" Margin="0,0,8,8"
+                        Click="Run_Click"/>
+                <Button Content="XBOX SERVICES" Tag="Services" Style="{StaticResource PrimaryButton}" Padding="12,7" Margin="0,0,8,8"
+                        Click="Run_Click"
+                        ToolTip="Name lookup, connection to port 443 and secure handshake for the real-time, session and matchmaking services, then a request to the real-time service."/>
+                <Button Content="CONNECTION PATH" Tag="Path" Style="{StaticResource PrimaryButton}" Padding="12,7" Margin="0,0,8,8"
+                        Click="Run_Click"
+                        ToolTip="Which network adapter and address Windows uses to reach the real-time service (shows whether a VPN is carrying it), and a ping."/>
+                <Button Content="ROUTE TRACE" Tag="Route" Style="{StaticResource PrimaryButton}" Padding="12,7" Margin="0,0,8,8"
+                        Click="Run_Click"
+                        ToolTip="Traces the route to the real-time service and to a second Xbox service for comparison. About 15 seconds."/>
+                <Button Content="PROXY + ADAPTERS" Tag="Environment" Style="{StaticResource PrimaryButton}" Padding="12,7" Margin="0,0,8,8"
+                        Click="Run_Click"
+                        ToolTip="Toolbox state, Windows proxy settings and the network adapters in use."/>
+            </WrapPanel>
+        </DockPanel>
+
+        <Border Grid.Row="2" Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                BorderThickness="1" CornerRadius="3" Padding="12,9" Margin="0,4,0,0">
+            <StackPanel>
+                <CheckBox x:Name="AdvancedLoggingBox" Style="{DynamicResource MapCheckBox}" FontSize="12"
+                          Content="Advanced logging" Click="AdvancedLogging_Click"/>
+                <TextBlock Margin="30,4,0,0" FontSize="10" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap"
+                           Text="Off by default. While on, the Toolbox keeps a matchmaking trace: each search MCC starts and how Xbox answered, every server MCC exchanges packets with and whether it replied, each change to the MCC port block, and an Xbox services test at Toolbox start, at each MCC sign-in and when a search stalls. Results from this tab are added too. Player ids, gamertags and sign-in tokens are left out. The trace is saved on this PC and goes into EXPORT LOGS on the Log tab."/>
+                <CheckBox x:Name="XboxFixBox" Style="{DynamicResource MapCheckBox}" FontSize="12" Margin="0,12,0,0"
+                          Content="Xbox connection fix" Click="XboxFix_Click"/>
+                <TextBlock Margin="30,4,0,0" FontSize="10" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap"
+                           Text="For MCC stuck on &quot;checking for rejoins&quot;. Sends one connection, to Xbox&apos;s real-time service, through the Toolbox relay server. Your game connection is not affected and the relay cannot read anything. The Toolbox turns this on by itself when it finds your internet provider cannot reach that service; use this switch to turn it on or off yourself. Windows asks for permission each time it changes. It stays on while the Toolbox is closed. Restart MCC after changing it."/>
+                <TextBlock x:Name="XboxFixStatus" Margin="30,4,0,0" FontSize="10" TextWrapping="Wrap"
+                           Foreground="{DynamicResource TextBrush}"/>
+            </StackPanel>
+        </Border>
+
+        <TextBlock x:Name="StatusText" Grid.Row="3" Margin="0,10,0,8" FontSize="11" TextWrapping="Wrap"
+                   Foreground="{DynamicResource MutedBrush}" Text="No test run yet."/>
+
+        <Border Grid.Row="4" Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                BorderThickness="1" CornerRadius="2">
+            <TextBox x:Name="ResultsBox" IsUndoEnabled="False" Background="Transparent" BorderThickness="0"
+                     Foreground="{DynamicResource TextBrush}" FontFamily="Consolas" FontSize="12" Padding="14,10"
+                     IsReadOnly="True" IsReadOnlyCaretVisible="True" AcceptsReturn="True" TextWrapping="Wrap"
+                     HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto"
+                     AutomationProperties.Name="Network test results"/>
+        </Border>
+    </Grid>
+</UserControl>
