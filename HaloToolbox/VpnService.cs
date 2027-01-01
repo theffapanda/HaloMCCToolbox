@@ -1078,6 +1078,10 @@ internal sealed class VpnService : IDisposable
             "--pull-filter", "ignore", "block-outside-dns",
             "--pull-filter", "ignore", "dhcp-option DNS",
             "--pull-filter", "ignore", "dns",
+            // Set the tunnel address directly. The default asks Windows to
+            // collect it over DHCP, which can go unanswered while the packet
+            // router is running and leaves the adapter on 169.254.x.x.
+            "--ip-win32", "netsh",
             "--route", "0.0.0.0", "0.0.0.0", "vpn_gateway", "9999",
             "--log", logPath,
             "--verb", "3"
@@ -1213,11 +1217,11 @@ internal sealed class VpnService : IDisposable
                 throw new InvalidOperationException(ReadOpenVpnFailure(logPath) ?? "OpenVPN exited before connecting.");
 
             string log = ReadSharedText(logPath);
-            if (log.Contains("Initialization Sequence Completed", StringComparison.OrdinalIgnoreCase))
-                return;
             string? failure = FindFailure(log);
             if (failure is not null)
                 throw new InvalidOperationException(failure);
+            if (log.Contains("Initialization Sequence Completed", StringComparison.OrdinalIgnoreCase))
+                return;
             await Task.Delay(250, cancellationToken);
         }
         throw new TimeoutException("NordVPN did not connect within 45 seconds. Check the service credentials and profile.");
@@ -1366,6 +1370,10 @@ internal sealed class VpnService : IDisposable
             return "NordVPN rejected the service credentials.";
         if (log.Contains("All ovpn-dco adapters on this system are currently in use", StringComparison.OrdinalIgnoreCase))
             return "The OpenVPN adapter is busy. Close other VPN applications and try again.";
+        // OpenVPN logs this when its adapter never became usable. It still
+        // contains the normal success text, so it must be checked first.
+        if (log.Contains("Initialization Sequence Completed With Errors", StringComparison.OrdinalIgnoreCase))
+            return "NordVPN accepted the connection, but Windows did not finish setting up the VPN adapter's address or route. See openvpn.log or openvpn-switch.log for details.";
         string? fatal = log.Split('\n').LastOrDefault(line => line.Contains("fatal", StringComparison.OrdinalIgnoreCase));
         return string.IsNullOrWhiteSpace(fatal) ? null : fatal.Trim();
     }

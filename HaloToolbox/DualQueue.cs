@@ -392,10 +392,20 @@ internal sealed class DualQueue(DualQueue.SendAsync send, Action<string> log, Fu
         if (idle) Report(ReadyText());
     }
 
-    /// <summary>Every mode this queue offers now: the fixed ones, then featured ones MCC searched in the last two weeks.</summary>
+    /// <summary>
+    /// What MCC's own schedule says a queue (by its Xbox queue name) offers this week, see PlaylistSchedule. Null from it means
+    /// the schedule could not be read.
+    /// </summary>
+    public Func<string, IReadOnlyCollection<string>?>? OfferedNow { get; set; }
+
+    /// <summary>
+    /// Every mode this queue offers now: the fixed ones, then this week's featured ones from MCC's schedule. Without the schedule
+    /// the featured ones are those MCC searched in the last two weeks, which can name a mode that has rotated out.
+    /// </summary>
     public IReadOnlyList<string> Options(SocialQueue queue)
     {
-        var featured = Featured(queue).Where(f => DateTime.UtcNow - f.Value < FeaturedFor).Select(f => f.Key);
+        var featured = !queue.Ranked && OfferedNow?.Invoke(queue.Hopper) is { } scheduled ? scheduled
+            : Featured(queue).Where(f => DateTime.UtcNow - f.Value < FeaturedFor).Select(f => f.Key);
         return [.. AlwaysOffered(queue).Union(featured.Order())];
     }
 

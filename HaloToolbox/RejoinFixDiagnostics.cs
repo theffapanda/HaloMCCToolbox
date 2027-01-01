@@ -17,6 +17,8 @@ internal static class RejoinFixPaths
     public static string LastSmartMatchTicketFile => Path.Combine(RootDirectory, "last-smartmatch-ticket.json");
     public static string DualQueueLogFile => Path.Combine(RootDirectory, "dual-queue.log");
     public static string DualQueueLearnedFile(string queue) => Path.Combine(RootDirectory, $"dual-queue-{queue}.json");
+    public static string PlaylistScheduleFile => Path.Combine(RootDirectory, "playlist-schedule.json");
+    public static string PlaylistDatabaseFile => Path.Combine(RootDirectory, "playlist-database.xml");
     public static string MenuSwitchPicturesDirectory => Path.Combine(RootDirectory, "menu-switch");
     public static string MultiQueueOptionsFile => Path.Combine(RootDirectory, "multi-queue-options.json");
     public static string DualQueueSelectionFile => Path.Combine(RootDirectory, "dual-queue-selection.txt");

@@ -231,6 +231,10 @@ public class ProxyService : IDisposable
         DualQueue.PressMenus = menu.SwitchAsync;
         DualQueue.LookAtMenu = menu.LookAsync;
         DualQueue.GameReport = MccMenu.LastGameReport;
+        var schedule = new PlaylistScheduleFeed(RejoinFixPaths.PlaylistScheduleFile, RejoinFixPaths.PlaylistDatabaseFile,
+            message => RejoinFixDiagnostics.Info("dual-queue", message));
+        DualQueue.OfferedNow = schedule.OfferedNow;
+        schedule.Start();
     }
 
     // Goes straight to Xbox, so the proxy never mistakes these for MCC's own requests.
@@ -4070,6 +4074,37 @@ public class ProxyService : IDisposable
             return XboxCareerStats.Parse(await response.Content.ReadAsStringAsync(timeout.Token), xuid);
         }
         catch (Exception) { return null; }
+    }
+
+    /// <summary>The signed-in account's own Xbox block list with gamertags, read with the sign-in captured from MCC.</summary>
+    public Task<IReadOnlyList<BlockedPlayer>> GetBlockListAsync(CancellationToken cancellationToken = default) =>
+        WithXboxSignInAsync(authorization => XboxBlockList.FetchAsync(_refreshClient, authorization, cancellationToken));
+
+    /// <summary>Puts one player on the signed-in account's Xbox block list, or takes them off.</summary>
+    public Task SetBlockedAsync(string xuid, bool blocked, CancellationToken cancellationToken = default) =>
+        WithXboxSignInAsync(async authorization =>
+        {
+            await XboxBlockList.SetBlockedAsync(_refreshClient, authorization, xuid, blocked, cancellationToken);
+            return true;
+        });
+
+    private async Task<T> WithXboxSignInAsync<T>(Func<string, Task<T>> call)
+    {
+        const string howToSignIn = "Start the MCC Data Proxy on Dashboard, launch MCC, and start a matchmaking search.";
+        string? authorization;
+        lock (_smartMatchAuthLock)
+            _smartMatchRequestHeaders.TryGetValue("Authorization", out authorization);
+        if (string.IsNullOrWhiteSpace(authorization))
+            throw new InvalidOperationException($"Xbox sign-in is missing. {howToSignIn}");
+        try
+        {
+            return await call(authorization);
+        }
+        catch (XboxSignInRejectedException)
+        {
+            ClearPersistedSmartMatchAuthorization(authorization);
+            throw new InvalidOperationException($"Xbox rejected the saved sign-in, so it was cleared. {howToSignIn}");
+        }
     }
 
     public async Task<HopperPopulationResult> GetHopperStatisticsAsync(string hopperName, CancellationToken cancellationToken = default)

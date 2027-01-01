@@ -11,5 +11,6 @@
     <Compile Include="../../HaloToolbox/MultiQueueOptions.cs" Link="MultiQueueOptions.cs" />
     <Compile Include="../../HaloToolbox/MccMenuWalk.cs" Link="MccMenuWalk.cs" />
     <Compile Include="../../HaloToolbox/MatchSound.cs" Link="MatchSound.cs" />
+    <Compile Include="../../HaloToolbox/PlaylistSchedule.cs" Link="PlaylistSchedule.cs" />
   </ItemGroup>
 </Project>

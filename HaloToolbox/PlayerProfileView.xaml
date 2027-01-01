@@ -25,6 +25,24 @@
             <Setter Property="Padding" Value="12,9"/>
             <Setter Property="Margin" Value="0,0,8,0"/>
         </Style>
+        <Style x:Key="GridHeader" TargetType="DataGridColumnHeader">
+            <Setter Property="Background" Value="{DynamicResource PanelBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
+            <Setter Property="BorderThickness" Value="0,0,0,1"/>
+            <Setter Property="Padding" Value="4,6"/>
+            <Setter Property="FontSize" Value="10"/>
+        </Style>
+        <Style x:Key="GridCell" TargetType="DataGridCell">
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Padding" Value="4,5"/>
+            <Style.Triggers>
+                <Trigger Property="IsSelected" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource ComboSelectedBrush}"/>
+                    <Setter Property="Foreground" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=DataGridRow}}"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
     </UserControl.Resources>
     <Grid Margin="20,14">
         <Grid.RowDefinitions>
@@ -35,12 +53,18 @@
         </Grid.RowDefinitions>
 
         <StackPanel>
-            <TextBlock Text="PLAYER PROFILE" FontSize="16" FontWeight="Bold"/>
-            <TextBlock Text="Look up a player's MCC record and playlist ranks by name."
+            <TextBlock Text="PROFILE / BLOCK LIST" FontSize="16" FontWeight="Bold"/>
+            <TextBlock Text="Look up a player's MCC record and playlist ranks by name, or block and unblock players on Xbox from your block list and the players you have matched."
                        Margin="0,6,0,12" FontSize="10" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap"/>
         </StackPanel>
 
         <DockPanel Grid.Row="1">
+            <Button x:Name="MatchedButton" DockPanel.Dock="Right" Content="MATCHED PLAYERS"
+                    Style="{StaticResource PrimaryButton}" Padding="14,7" Margin="10,0,0,0" Click="Matched_Click"
+                    ToolTip="List the players from your matchmaking lobbies, to block or unblock them"/>
+            <Button x:Name="BlockListButton" DockPanel.Dock="Right" Content="MY BLOCK LIST"
+                    Style="{StaticResource PrimaryButton}" Padding="14,7" Margin="10,0,0,0" Click="BlockList_Click"
+                    ToolTip="List the players you have blocked on Xbox, with their gamertags"/>
             <Button x:Name="PullButton" DockPanel.Dock="Right" Content="PULL PROFILE" IsEnabled="False"
                     Style="{StaticResource PrimaryButton}" Padding="14,7" Margin="10,0,0,0" Click="Pull_Click"/>
             <TextBox x:Name="TargetBox" MaxLength="32" Padding="9,7" FontSize="13"
@@ -62,6 +86,10 @@
             <DockPanel Margin="0,0,0,10">
                 <Button DockPanel.Dock="Right" Content="COPY REPORT" Style="{StaticResource PrimaryButton}"
                         Padding="10,5" VerticalAlignment="Center" Click="Copy_Click"/>
+                <Button x:Name="ProfileBlockButton" DockPanel.Dock="Right" Content="BLOCK PLAYER"
+                        Style="{StaticResource PrimaryButton}" Padding="10,5" Margin="0,0,10,0"
+                        VerticalAlignment="Center" Click="ProfileBlock_Click"
+                        ToolTip="Block this player on Xbox"/>
                 <StackPanel>
                     <TextBlock x:Name="NameText" FontSize="18" FontWeight="Bold"
                                Foreground="{DynamicResource AccentBrush}" TextTrimming="CharacterEllipsis"/>
@@ -103,22 +131,13 @@
                       HorizontalScrollBarVisibility="Disabled" MinRowHeight="26"
                       SelectionMode="Single" RowDetailsVisibilityMode="VisibleWhenSelected"
                       VirtualizingPanel.ScrollUnit="Pixel"
+                      ColumnHeaderStyle="{StaticResource GridHeader}" CellStyle="{StaticResource GridCell}"
                       Background="{DynamicResource SurfaceBrush}" Foreground="{DynamicResource TextBrush}"
                       BorderBrush="{DynamicResource BorderBrush}" RowBackground="Transparent"
                       HorizontalGridLinesBrush="{DynamicResource BorderBrush}">
                 <DataGrid.Resources>
                     <Style TargetType="ScrollBar" BasedOn="{StaticResource FlatScrollBar}"/>
                 </DataGrid.Resources>
-                <DataGrid.ColumnHeaderStyle>
-                    <Style TargetType="DataGridColumnHeader">
-                        <Setter Property="Background" Value="{DynamicResource PanelBrush}"/>
-                        <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
-                        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
-                        <Setter Property="BorderThickness" Value="0,0,0,1"/>
-                        <Setter Property="Padding" Value="4,6"/>
-                        <Setter Property="FontSize" Value="10"/>
-                    </Style>
-                </DataGrid.ColumnHeaderStyle>
                 <DataGrid.RowStyle>
                     <Style TargetType="DataGridRow">
                         <Style.Triggers>
@@ -128,18 +147,6 @@
                         </Style.Triggers>
                     </Style>
                 </DataGrid.RowStyle>
-                <DataGrid.CellStyle>
-                    <Style TargetType="DataGridCell">
-                        <Setter Property="BorderThickness" Value="0"/>
-                        <Setter Property="Padding" Value="4,5"/>
-                        <Style.Triggers>
-                            <Trigger Property="IsSelected" Value="True">
-                                <Setter Property="Background" Value="{DynamicResource ComboSelectedBrush}"/>
-                                <Setter Property="Foreground" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=DataGridRow}}"/>
-                            </Trigger>
-                        </Style.Triggers>
-                    </Style>
-                </DataGrid.CellStyle>
                 <DataGrid.RowDetailsTemplate>
                     <DataTemplate>
                         <Border Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource BorderBrush}"
@@ -184,6 +191,63 @@
                     <DataGridTextColumn Header="RANK" Binding="{Binding RankText}" Width="80"/>
                     <DataGridTextColumn Header="ALTERED-NAME RANK" Binding="{Binding AlteredText}" Width="2*"/>
                     <DataGridTextColumn Header="LEVEL LOCK CHECK" Binding="{Binding OutcomeText}" Width="1.6*"/>
+                </DataGrid.Columns>
+            </DataGrid>
+        </Grid>
+
+        <Grid x:Name="BlockListPanel" Grid.Row="3" Visibility="Collapsed">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+            <DockPanel Margin="0,0,0,10">
+                <Button x:Name="BlockButton" DockPanel.Dock="Right" Content="BLOCK" IsEnabled="False"
+                        Style="{StaticResource PrimaryButton}" Padding="10,5" Margin="10,0,0,0"
+                        VerticalAlignment="Center" Click="Block_Click"
+                        ToolTip="Block every selected player who is not blocked"/>
+                <Button x:Name="UnblockButton" DockPanel.Dock="Right" Content="UNBLOCK" IsEnabled="False"
+                        Style="{StaticResource PrimaryButton}" Padding="10,5" Margin="10,0,0,0"
+                        VerticalAlignment="Center" Click="Unblock_Click"
+                        ToolTip="Take every selected blocked player off your Xbox block list"/>
+                <TextBox x:Name="BlockFilterBox" DockPanel.Dock="Right" Width="220" MaxLength="32" Padding="7,5"
+                         VerticalAlignment="Center"
+                         Background="{DynamicResource SurfaceBrush}" Foreground="{DynamicResource TextBrush}"
+                         BorderBrush="{DynamicResource BorderBrush}" CaretBrush="{DynamicResource TextBrush}"
+                         AutomationProperties.Name="Find a blocked player" ToolTip="Type part of a gamertag or XUID"
+                         TextChanged="BlockFilterBox_TextChanged"/>
+                <TextBlock DockPanel.Dock="Right" Text="FIND" Style="{StaticResource StatLabel}"
+                           VerticalAlignment="Center" Margin="0,0,8,0"/>
+                <StackPanel>
+                    <TextBlock x:Name="ListTitleText" Text="MY BLOCK LIST" FontSize="18" FontWeight="Bold"
+                               Foreground="{DynamicResource AccentBrush}"/>
+                    <TextBlock x:Name="BlockCountText" Style="{StaticResource StatLabel}" Margin="0,3,0,0"/>
+                </StackPanel>
+            </DockPanel>
+            <DataGrid x:Name="BlockGrid" Grid.Row="1" AutoGenerateColumns="False" IsReadOnly="True"
+                      CanUserAddRows="False" HeadersVisibility="Column" GridLinesVisibility="Horizontal"
+                      HorizontalScrollBarVisibility="Disabled" MinRowHeight="26" SelectionMode="Extended"
+                      VirtualizingPanel.ScrollUnit="Pixel" SelectionChanged="BlockGrid_SelectionChanged" MouseDoubleClick="BlockGrid_MouseDoubleClick"
+                      ColumnHeaderStyle="{StaticResource GridHeader}" CellStyle="{StaticResource GridCell}"
+                      Background="{DynamicResource SurfaceBrush}" Foreground="{DynamicResource TextBrush}"
+                      BorderBrush="{DynamicResource BorderBrush}" RowBackground="Transparent"
+                      HorizontalGridLinesBrush="{DynamicResource BorderBrush}">
+                <DataGrid.Resources>
+                    <Style TargetType="ScrollBar" BasedOn="{StaticResource FlatScrollBar}"/>
+                </DataGrid.Resources>
+                <DataGrid.RowStyle>
+                    <Style TargetType="DataGridRow">
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding Changed}" Value="True">
+                                <Setter Property="Foreground" Value="{DynamicResource OrangeBrush}"/>
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </DataGrid.RowStyle>
+                <DataGrid.Columns>
+                    <DataGridTextColumn Header="GAMERTAG" Binding="{Binding Name}" Width="2*"/>
+                    <DataGridTextColumn Header="XUID" Binding="{Binding Xuid}" Width="*"/>
+                    <DataGridTextColumn Header="LAST MATCHED" Binding="{Binding LastMatchedText}" Width="130"/>
+                    <DataGridTextColumn Header="STATUS" Binding="{Binding StatusText}" Width="110"/>
                 </DataGrid.Columns>
             </DataGrid>
         </Grid>

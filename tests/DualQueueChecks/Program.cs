@@ -278,6 +278,72 @@ await Check("a featured mode MCC searched is offered, and stays after a search w
     w => { w.Modes = ["Halo3_brSlayer", "Halo3_grifballFeatured"]; w.Learn(); w.Modes = ["Halo3_brSlayer"]; w.Learn(); return Task.CompletedTask; },
     w => w.Queue.Options(Queue("8v8")).Contains("Halo3_grifballFeatured") && !w.Queue.Options(Queue("4v4")).Contains("Halo3_grifballFeatured") &&
          DualQueue.ModeName("grifballFeatured") == "Grifball (featured)" && DualQueue.ModeName("escalationSlayerFeatured") == "Escalation slayer (featured)");
+// MCC's own schedule and playlist database, cut down to three weeks and a few playlists.
+const string ScheduleFile = """
+    {"FallbackCollectionName":"Base","HopperCollectionDefinitions":{
+      "Base":{"Base":{"AvailableMixTags":["brSlayer","snipers"],"AvailableHoppers":["MEDIUM","RUMBLE","H3Ranked"]}},
+      "RankedA":{"Inherits":"Base","Additions":{"AvailableHoppers":["H2A"]}},
+      "GrifballWeek":{"Inherits":"RankedA","Additions":{"AvailableMixTags":["grifballFeatured"]}},
+      "RaceWeek":{"Inherits":"Base","Additions":{"AvailableMixTags":["rocketRaceFeatured"],"AvailableHoppers":["MULTI"]}},
+      "FiestaWeek":{"Inherits":"RankedA","Additions":{"AvailableMixTags":["fiestaFeatured"]},"Subtractions":{"AvailableMixTags":["snipers"]}}},
+     "HopperSchedule":[
+      {"StartDateUtc":"2026-12-16T17:00:00Z","EndDateUtc":"2026-12-23T16:59:59Z","HopperCollection":"GrifballWeek"},
+      {"StartDateUtc":"2026-12-23T17:00:00Z","EndDateUtc":"2026-12-30T16:59:59Z","HopperCollection":"RaceWeek"},
+      {"StartDateUtc":"2026-12-30T17:00:00Z","EndDateUtc":"2027-01-06T16:59:59Z","HopperCollection":"FiestaWeek"}]}
+    """;
+const string DatabaseFile = """
+    <?xml version='1.0' encoding="utf-8"?>
+    <FindGame>
+      <Playlist id="MEDIUM" isMix="true" availableMixTags="brSlayer,snipers,fiestaFeatured,grifballFeatured" mpsdHopperName="Cascade8PTeamMix">
+        <HopperEntry tag="brSlayer" map="_map_id_haloreach_countdown" />
+        <HopperEntry tag="brSlayer" map="_map_id_halo3_guardian" />
+        <HopperEntry tag="snipers" map="_map_id_halo3_guardian" />
+        <HopperEntry tag="fiestaFeatured" secondary_tag="actionsack" map="_map_id_groundhog_lockout" />
+        <HopperEntry tag="fiestaFeatured" secondary_tag="actionsack" map="_map_id_halo3_guardian" />
+        <HopperEntry tag="fiestaFeatured" secondary_tag="actionsack" map="_map_id_halo3_construct" />
+        <HopperEntry tag="grifballFeatured" map="_map_id_halo4_forge_island" />
+        <!--<HopperEntry tag="grifballFeatured" map="_map_id_halo1_hangemhigh" />-->
+        <HopperEntry tag="mayhemFeatured" map="_map_id_halo1_hangemhigh" />
+      </Playlist>
+      <Playlist id="MULTI" isMix="true" availableMixTags="rocketRaceFeatured" mpsdHopperName="Cascade8pTeamMix">
+        <HopperEntry tag="rocketRaceFeatured" map="_map_id_halo3_sandtrap" />
+      </Playlist>
+      <Playlist id="RUMBLE" isMix="true" availableMixTags="brSlayer,fiestaFeatured" mpsdHopperName="Cascade8PFFAMix">
+        <HopperEntry tag="brSlayer" map="_map_id_halo2_lockout" />
+        <HopperEntry tag="fiestaFeatured" map="_map_id_halo2_lockout" />
+      </Playlist>
+      <Playlist id="H3Ranked" isRanked="true" mpsdHopperName="Cascade8PTeamRanked">
+        <HopperEntry tag="brSlayer" map="_map_id_halo3_guardian" />
+      </Playlist>
+    </FindGame>
+    """;
+PlaylistSchedule.Week WeekAt(string utc) => PlaylistSchedule.Parse(ScheduleFile, DatabaseFile).At(DateTime.Parse(utc).ToUniversalTime());
+
+await Check("schedule: the week's featured mode comes with the games that have maps for it, in every queue that has it", _ => Task.CompletedTask,
+    _ => WeekAt("2026-12-30T19:00:00Z") is { Collection: "FiestaWeek" } week && week.Until == new DateTime(2027, 1, 6, 17, 0, 0, DateTimeKind.Utc)
+      && week.For("Cascade8PTeamMix").Order().SequenceEqual(["Halo2A_fiestaFeatured", "Halo3_brSlayer", "Halo3_fiestaFeatured", "HaloReach_brSlayer"]) // snipers was taken out
+      && week.For("Cascade8PFFAMix").Order().SequenceEqual(["Halo2_brSlayer", "Halo2_fiestaFeatured"]) && week.For("Cascade8PTeamRanked") is []);
+await Check("schedule: last week's featured mode is gone at the weekly change, to the second", _ => Task.CompletedTask,
+    _ => WeekAt("2026-12-23T16:59:59Z").For("Cascade8PTeamMix").Contains("Halo4_grifballFeatured") && !WeekAt("2026-12-23T17:00:00Z").For("Cascade8PTeamMix").Any(m => m.Contains("Featured"))
+      && WeekAt("2026-12-30T16:59:59.5Z").Collection == "RaceWeek" && WeekAt("2026-12-30T17:00:00Z").Collection == "FiestaWeek");
+await Check("schedule: Rocket Race's own playlist is not 4v4, though its queue name differs only in one letter's case", _ => Task.CompletedTask,
+    _ => WeekAt("2026-12-24T00:00:00Z") is var week && week.For("Cascade8PTeamMix").Order().SequenceEqual(["Halo3_brSlayer", "Halo3_snipers", "HaloReach_brSlayer"])
+      && week.For("Cascade8pTeamMix") is ["Halo3_rocketRaceFeatured"]);
+await Check("schedule: outside every listed week the fallback collection counts, until the first week starts", _ => Task.CompletedTask,
+    _ => WeekAt("2026-01-01T00:00:00Z") is { Collection: "Base" } early && early.Until == new DateTime(2026, 12, 16, 17, 0, 0, DateTimeKind.Utc)
+      && WeekAt("2028-01-01T00:00:00Z") is { Collection: "Base" } late && late.Until == DateTime.MaxValue && late.For("Cascade8PTeamMix").Length == 3);
+await Check("schedule: it replaces what MCC was seen searching, so a mode that rotated out is no longer offered", _ => Task.CompletedTask,
+    w =>
+    {
+        w.Modes = ["Halo3_brSlayer", "Halo3_grifballFeatured"]; w.Learn(); // 8v8 in this fake MCC
+        bool before = w.Queue.Options(Queue("8v8")).Contains("Halo3_grifballFeatured");
+        var week = WeekAt("2026-12-30T19:00:00Z");
+        w.Queue.OfferedNow = week.For;
+        var four = w.Queue.Options(Queue("4v4"));
+        return before && !w.Queue.Options(Queue("8v8")).Contains("Halo3_grifballFeatured") && w.Queue.Options(Queue("8v8")).Count == 37 // no 8v8 playlist in the cut-down file
+            && four.Count == 50 && four.Take(48).All(m => !m.Contains("Featured")) && four.Skip(48).SequenceEqual(["Halo2A_fiestaFeatured", "Halo3_fiestaFeatured"])
+            && w.Queue.Options(Queue("ffa"))[^1] == "Halo2_fiestaFeatured" && w.Queue.Options(Queue("h3-slayer")).Count == 0;
+    });
 await Check("a search from Firefight does not give 8v8 its input rules, one from 4v4 does",
     async w =>
     {

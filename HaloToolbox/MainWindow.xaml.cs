@@ -230,6 +230,7 @@ namespace HaloToolbox
         private Vpn? _vpnTab;
         private NetworkTestView? _networkTestTab;
         private PlayerProfileView? _playerProfileTab;
+        private readonly MatchedPlayerLog _matchedPlayerLog = new(Path.Combine(App.ToolboxDataRoot, "matched-players.json"));
         private BanChecker? _banCheckerTab;
         private MatchHistory? _matchHistoryTab;
         private string _playlistsMccPath = App.DefaultMccPath;
@@ -535,6 +536,7 @@ namespace HaloToolbox
                                 StatsRememberGamertagForXuid(normalizedXuid, ping.Gamertag);
                             }
                         }
+                        _matchedPlayerLog.Seen(_statsMatchmakingPings.Keys.ToList(), DateTime.UtcNow);
                     }
 
                     StatsRebuildCurrentLobbyRows();
@@ -1184,7 +1186,11 @@ namespace HaloToolbox
             if (_playerProfileTab is not null)
                 return _playerProfileTab;
 
-            _playerProfileTab = new PlayerProfileView(FetchPlayerProfileAsync);
+            _playerProfileTab = new PlayerProfileView(
+                FetchPlayerProfileAsync,
+                () => _rejoinProxy.GetBlockListAsync(),
+                (player, blocked) => _rejoinProxy.SetBlockedAsync(player.Xuid, blocked),
+                GetMatchedPlayers);
             PlayerProfileHost.Content = _playerProfileTab;
             return _playerProfileTab;
         }
@@ -1244,6 +1250,28 @@ namespace HaloToolbox
                 throw new InvalidOperationException(
                     "MCC rejected the stored authorization, so it was cleared. Start the MCC Data Proxy, launch MCC, and open Multiplayer to capture a new one.");
             }
+        }
+
+        /// <summary>Every real Xbox account seen in this user's matchmaking lobbies, without the user themself.</summary>
+        private IReadOnlyList<MatchedPlayer> GetMatchedPlayers()
+        {
+            Dictionary<string, string> names;
+            string me;
+            lock (_statsLock)
+            {
+                names = new Dictionary<string, string>(_statsGamertagsByXuid, StringComparer.Ordinal);
+                me = _statsGamertag;
+            }
+            var lastMatched = _matchedPlayerLog.Snapshot();
+            return names.Keys.Union(lastMatched.Keys)
+                // Guests and split-screen players have ids outside the Xbox account range and cannot be blocked.
+                .Where(xuid => xuid.Length == 16 && xuid.StartsWith("25", StringComparison.Ordinal) && xuid.All(char.IsAsciiDigit))
+                .Select(xuid => new MatchedPlayer(
+                    xuid,
+                    names.GetValueOrDefault(xuid, ""),
+                    lastMatched.TryGetValue(xuid, out DateTime when) ? when : null))
+                .Where(player => me.Length == 0 || !player.Gamertag.Equals(me, StringComparison.OrdinalIgnoreCase))
+                .ToList();
         }
 
         private MatchHistory EnsureMatchHistoryTab()
